@@ -17,7 +17,11 @@ import {
   applySecurityHeaders,
   authenticateTenant,
   requireRole,
-  generateSignedJWT
+  generateSignedJWT,
+  assertProductionSecurityConfig,
+  createRateLimiter,
+  safeTimingEqual,
+  verifyFirebaseIdToken
 } from './auth';
 import {
   createCheckoutSession,
@@ -38,6 +42,8 @@ import { vectorStore } from './db/vectorStore';
 import { ssoManager } from './sso/index';
 import { scimManager } from './sso/scim';
 import { fastMcpServer } from './mcp/fastMcpServer';
+import { autoOntologyMcpServer } from './mcp/autoOntologyMcpServer';
+import { silverScoutAutoOntology } from './ontology/autoOntologyEngine';
 import { soc2AndDrEngine } from './compliance/soc2AndDrEngine';
 import { liveIntegrations } from './integrations/liveProviders';
 
@@ -110,15 +116,103 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-app.post('/api/auth/token', (req, res) => {
-  const { uid, role, fundId, email } = req.body || {};
+// Per-Tenant & Per-IP Rate Limiters (Protects Auth, AI Inference & Paid API Fulfillment)
+const authRateLimiter = createRateLimiter({
+  keyPrefix: 'auth',
+  windowMs: 15 * 60 * 1000,
+  maxRequests: Number(process.env.RATE_LIMIT_AUTH_MAX) || 60
+});
+
+const aiRateLimiter = createRateLimiter({
+  keyPrefix: 'ai',
+  windowMs: 60 * 1000,
+  maxRequests: Number(process.env.RATE_LIMIT_AI_MAX) || 60
+});
+
+const paidFulfillmentRateLimiter = createRateLimiter({
+  keyPrefix: 'paid_fulfillment',
+  windowMs: 60 * 1000,
+  maxRequests: Number(process.env.RATE_LIMIT_PAID_MAX) || 20
+});
+
+app.post('/api/auth/token', authRateLimiter, async (req, res) => {
+  const { uid, role, fundId, email, firebaseIdToken, pilotAccessKey } = req.body || {};
+  const headerPilotKey = (req.headers['x-pilot-access-key'] as string) || pilotAccessKey || '';
+  const configuredPilotKey = process.env.PILOT_ACCESS_KEY || '';
+  const hasValidPilotKey = Boolean(configuredPilotKey && safeTimingEqual(headerPilotKey, configuredPilotKey));
+
+  // 1. Verify Firebase ID Token if provided (production primary path)
+  const bearerHeader = req.headers.authorization;
+  const candidateIdToken =
+    firebaseIdToken ||
+    (bearerHeader && bearerHeader.startsWith('Bearer ') ? bearerHeader.substring(7).trim() : '');
+
+  let verifiedFirebaseUser: { uid: string; email: string } | null = null;
+  if (candidateIdToken) {
+    verifiedFirebaseUser = await verifyFirebaseIdToken(candidateIdToken);
+  }
+
+  const isProd = process.env.NODE_ENV === 'production';
+
+  // In production, NEVER allow unauthenticated token minting
+  if (isProd && !verifiedFirebaseUser && !hasValidPilotKey) {
+    return res.status(401).json({
+      error: 'AUTH_REQUIRED',
+      message:
+        'Production token exchange requires a verified Firebase ID token or valid PILOT_ACCESS_KEY.'
+    });
+  }
+
+  // Prevent arbitrary privilege escalation to 'admin' unless explicitly authorized
+  const adminEmails = (process.env.ADMIN_EMAILS || '')
+    .split(',')
+    .map(e => e.trim().toLowerCase())
+    .filter(Boolean);
+
+  const requestedRole = role || 'associate';
+  const resolvedEmail = verifiedFirebaseUser?.email || email || `${uid || 'analyst-1'}@${fundId || 'redwood-cap'}.com`;
+  const isAllowlistedAdmin = adminEmails.includes(resolvedEmail.toLowerCase());
+
+  if (
+    requestedRole === 'admin' &&
+    !hasValidPilotKey &&
+    !isAllowlistedAdmin &&
+    process.env.ALLOW_DEV_ADMIN !== 'true'
+  ) {
+    return res.status(403).json({
+      error: 'PRIVILEGE_ESCALATION_BLOCKED',
+      message: 'Cannot self-mint admin role without allowlisted admin identity or PILOT_ACCESS_KEY.'
+    });
+  }
+
+  const resolvedUid = verifiedFirebaseUser?.uid || uid || 'analyst-1';
+  const resolvedFundId = fundId || 'redwood-cap';
+  const resolvedRole =
+    isAllowlistedAdmin
+      ? 'admin'
+      : requestedRole === 'partner' || requestedRole === 'associate' || requestedRole === 'viewer' || requestedRole === 'admin'
+      ? requestedRole
+      : 'associate';
+
   const token = generateSignedJWT({
-    uid: uid || 'analyst-1',
-    role: role || 'associate',
-    fundId: fundId || 'redwood-cap',
-    email: email || `${uid || 'analyst-1'}@${fundId || 'redwood-cap'}.com`
+    uid: resolvedUid,
+    role: resolvedRole,
+    fundId: resolvedFundId,
+    email: resolvedEmail
   });
-  res.json({ token, status: 'SUCCESS' });
+
+  auditLedger.recordEvent(
+    resolvedFundId,
+    'auth-session',
+    'JWT_TOKEN_ISSUED',
+    resolvedUid,
+    resolvedRole,
+    {
+      authMethod: verifiedFirebaseUser ? 'FIREBASE_ID_TOKEN' : hasValidPilotKey ? 'PILOT_ACCESS_KEY' : 'DEV_SESSION'
+    }
+  );
+
+  res.json({ token, status: 'SUCCESS', fundId: resolvedFundId, role: resolvedRole });
 });
 
 // -----------------------------------------------------------------------------
@@ -320,7 +414,7 @@ app.post('/api/funds/:fundId/deals/:dealId/transition', authenticateTenant, (req
 // -----------------------------------------------------------------------------
 // CONTROL PLANE: SECURE BACKEND AI PROXY (Eliminates Client API Key Exposure)
 // -----------------------------------------------------------------------------
-app.post('/api/funds/:fundId/ai/generate', authenticateTenant, async (req, res) => {
+app.post('/api/funds/:fundId/ai/generate', authenticateTenant, aiRateLimiter, async (req, res) => {
   const { fundId } = req.params;
   const { prompt, model = 'gemini-2.5-flash', config } = req.body;
 
@@ -366,7 +460,7 @@ app.post('/api/funds/:fundId/ai/generate', authenticateTenant, async (req, res) 
 // -----------------------------------------------------------------------------
 // CONTROL PLANE: AI GENERATION WITH DETERMINISTIC FINANCIAL GUARD
 // -----------------------------------------------------------------------------
-app.post('/api/funds/:fundId/ai/ic-memo', authenticateTenant, async (req, res) => {
+app.post('/api/funds/:fundId/ai/ic-memo', authenticateTenant, aiRateLimiter, async (req, res) => {
   const { fundId } = req.params;
   const { dealId, lead } = req.body;
 
@@ -477,7 +571,7 @@ Return strict JSON matching schema:
   }
 });
 
-app.post('/api/funds/:fundId/ai/analyze-leads', authenticateTenant, async (req, res) => {
+app.post('/api/funds/:fundId/ai/analyze-leads', authenticateTenant, aiRateLimiter, async (req, res) => {
   const { leads, feedbackExamples, industryMultiples, valuationParameters, useThinkingMode, customSystemPrompt } = req.body;
   if (!Array.isArray(leads) || leads.length === 0) {
     return res.status(400).json({ error: 'Expected non-empty array of leads' });
@@ -568,7 +662,7 @@ app.post('/api/funds/:fundId/ai/analyze-leads', authenticateTenant, async (req, 
 // -----------------------------------------------------------------------------
 // GEMINI 4 ARGON DEEP REASONING PIPELINE: CIM & QUALITY OF EARNINGS AUDIT
 // -----------------------------------------------------------------------------
-app.post('/api/funds/:fundId/ai/audit-cim', authenticateTenant, async (req, res) => {
+app.post('/api/funds/:fundId/ai/audit-cim', authenticateTenant, aiRateLimiter, async (req, res) => {
   const { documentText, targetName, reportedRevenue, reportedEbitda, reportedAddBacks } = req.body;
   if (!targetName) {
     return res.status(400).json({ error: 'Target business name is required' });
@@ -700,7 +794,7 @@ Return strict JSON:
   }
 });
 
-app.post('/api/funds/:fundId/ai/generate-cadence', authenticateTenant, async (req, res) => {
+app.post('/api/funds/:fundId/ai/generate-cadence', authenticateTenant, aiRateLimiter, async (req, res) => {
   const { lead } = req.body;
   if (!lead || !lead.name) {
     return res.status(400).json({ error: 'Lead with name is required' });
@@ -762,7 +856,7 @@ Return strict JSON with:
   }
 });
 
-app.post('/api/funds/:fundId/ai/parse-financials', authenticateTenant, async (req, res) => {
+app.post('/api/funds/:fundId/ai/parse-financials', authenticateTenant, aiRateLimiter, async (req, res) => {
   const { fileText, fileBase64 } = req.body;
   if (!fileText && !fileBase64) {
     return res.status(400).json({ error: 'fileText or fileBase64 required' });
@@ -1066,116 +1160,129 @@ app.get('/api/storage/status', authenticateTenant, (req, res) => {
 });
 
 // -----------------------------------------------------------------------------
-// PERSISTENT DATA PIPELINE: LEADS & LISTINGS CRUD (DOCKER VOLUME STORAGE)
+// PERSISTENT DATA PIPELINE: MULTI-TENANT LEADS CRUD (ROUTED THROUGH dbManager)
 // -----------------------------------------------------------------------------
 
-// Ensure initial seed leads exist in volume
+// Ensure initial seed leads exist in storage
 try {
-  const storedLeads = PersistentStorage.loadCollection<Lead>('leads', []);
-  if (storedLeads.length === 0) {
-    PersistentStorage.saveCollection('leads', INITIAL_SEEDED_LEADS);
-  }
+  dbManager.ensureSeeded(INITIAL_SEEDED_LEADS);
 } catch (err) {
-  console.warn('Persistent storage seed check warning:', err);
+  console.warn('Database seed check warning:', err);
 }
 
-app.get('/api/leads', (req, res) => {
-  const { fundId } = req.query;
-  let leads = PersistentStorage.loadCollection<Lead>('leads', INITIAL_SEEDED_LEADS);
-  if (fundId && typeof fundId === 'string') {
-    leads = leads.filter(l => l.fundId === fundId || !l.fundId);
+async function handleGetLeads(req: express.Request, res: express.Response) {
+  const caller = req.user!;
+  const requestedFund = (req.params.fundId || req.query.fundId) as string | undefined;
+  if (requestedFund && requestedFund !== caller.fundId && caller.role !== 'admin') {
+    return res.status(403).json({
+      error: 'TENANT_ACCESS_DENIED',
+      message: `Caller from fund '${caller.fundId}' cannot list leads for fund '${requestedFund}'`
+    });
   }
-  res.json({ leads, total: leads.length });
-});
+  const targetFundId = caller.role === 'admin' && requestedFund ? requestedFund : caller.fundId;
+  const leads = await dbManager.getLeads(targetFundId);
+  res.json({ leads, total: leads.length, fundId: targetFundId });
+}
 
-app.post('/api/leads', (req, res) => {
-  const newLead: Lead = req.body;
+async function handleCreateLead(req: express.Request, res: express.Response) {
+  const caller = req.user!;
+  const newLead: Lead = req.body || {};
   if (!newLead.name) {
     return res.status(400).json({ error: 'Lead name is required' });
   }
-  if (!newLead.id) {
-    newLead.id = `lead-${Date.now()}-${Math.random().toString(36).substring(7)}`;
-  }
-  if (!newLead.createdAt) {
-    newLead.createdAt = new Date().toISOString();
-  }
-  newLead.updatedAt = new Date().toISOString();
+  const targetFundId =
+    caller.role === 'admin' && (req.params.fundId || newLead.fundId)
+      ? (req.params.fundId || newLead.fundId)!
+      : caller.fundId;
 
-  const leads = PersistentStorage.loadCollection<Lead>('leads', INITIAL_SEEDED_LEADS);
-  const existingIdx = leads.findIndex(l => l.id === newLead.id);
-  if (existingIdx >= 0) {
-    leads[existingIdx] = { ...leads[existingIdx], ...newLead };
-  } else {
-    leads.unshift(newLead);
-  }
-  PersistentStorage.saveCollection('leads', leads);
+  const savedLead = await dbManager.upsertLead(targetFundId, newLead);
 
   auditLedger.recordEvent(
-    newLead.fundId || 'redwood-cap',
-    newLead.id,
+    targetFundId,
+    savedLead.id,
     'LEAD_PERSISTED',
-    (req as any).user?.uid || 'system',
-    (req as any).user?.role || 'admin',
-    { leadName: newLead.name, industry: newLead.industry }
+    caller.uid,
+    caller.role,
+    { leadName: savedLead.name, industry: savedLead.industry }
   );
 
-  res.status(201).json({ status: 'SUCCESS', lead: newLead });
-});
+  res.status(201).json({ status: 'SUCCESS', lead: savedLead });
+}
 
-app.put('/api/leads/:leadId', (req, res) => {
+async function handleUpdateLead(req: express.Request, res: express.Response) {
+  const caller = req.user!;
   const { leadId } = req.params;
-  const updates = req.body;
-  const leads = PersistentStorage.loadCollection<Lead>('leads', INITIAL_SEEDED_LEADS);
-  const idx = leads.findIndex(l => l.id === leadId);
+  const updates = req.body || {};
+  const targetFundId =
+    caller.role === 'admin' && req.params.fundId ? req.params.fundId : caller.fundId;
 
-  if (idx === -1) {
-    return res.status(404).json({ error: `Lead '${leadId}' not found` });
+  try {
+    const updatedLead = await dbManager.updateLead(
+      targetFundId,
+      leadId,
+      updates,
+      caller.role === 'admin'
+    );
+    if (!updatedLead) {
+      return res.status(404).json({ error: `Lead '${leadId}' not found` });
+    }
+
+    auditLedger.recordEvent(
+      updatedLead.fundId || targetFundId,
+      leadId,
+      'LEAD_UPDATED',
+      caller.uid,
+      caller.role,
+      { updatedFields: Object.keys(updates) }
+    );
+
+    res.json({ status: 'SUCCESS', lead: updatedLead });
+  } catch (err: any) {
+    if (err.message?.startsWith('TENANT_ACCESS_DENIED')) {
+      return res.status(403).json({ error: 'TENANT_ACCESS_DENIED', message: err.message });
+    }
+    res.status(500).json({ error: err.message || 'Failed to update lead' });
   }
+}
 
-  leads[idx] = {
-    ...leads[idx],
-    ...updates,
-    id: leadId,
-    updatedAt: new Date().toISOString()
-  };
-
-  PersistentStorage.saveCollection('leads', leads);
-
-  auditLedger.recordEvent(
-    leads[idx].fundId || 'redwood-cap',
-    leadId,
-    'LEAD_UPDATED',
-    (req as any).user?.uid || 'system',
-    (req as any).user?.role || 'admin',
-    { updatedFields: Object.keys(updates) }
-  );
-
-  res.json({ status: 'SUCCESS', lead: leads[idx] });
-});
-
-app.post('/api/leads/bulk', (req, res) => {
-  const incomingList: Lead[] = req.body.leads || [];
+async function handleBulkUpsertLeads(req: express.Request, res: express.Response) {
+  const caller = req.user!;
+  const incomingList: Lead[] = req.body?.leads || [];
   if (!Array.isArray(incomingList) || incomingList.length === 0) {
     return res.status(400).json({ error: 'Expected non-empty array of leads' });
   }
+  const targetFundId =
+    caller.role === 'admin' && req.params.fundId ? req.params.fundId : caller.fundId;
 
-  const existing = PersistentStorage.loadCollection<Lead>('leads', INITIAL_SEEDED_LEADS);
-  const leadMap = new Map(existing.map(l => [l.id, l]));
+  const result = await dbManager.bulkUpsertLeads(targetFundId, incomingList);
 
-  for (const item of incomingList) {
-    const id = item.id || `lead-${Date.now()}-${Math.random().toString(36).substring(7)}`;
-    leadMap.set(id, {
-      ...item,
-      id,
-      updatedAt: new Date().toISOString()
-    });
-  }
+  auditLedger.recordEvent(
+    targetFundId,
+    'bulk-import',
+    'LEADS_BULK_UPSERTED',
+    caller.uid,
+    caller.role,
+    { upsertedCount: result.upsertedCount, totalForFund: result.totalForFund }
+  );
 
-  const updated = Array.from(leadMap.values());
-  PersistentStorage.saveCollection('leads', updated);
+  res.json({
+    status: 'SUCCESS',
+    count: result.totalForFund,
+    upsertedCount: result.upsertedCount,
+    fundId: targetFundId
+  });
+}
 
-  res.json({ status: 'SUCCESS', count: updated.length, upsertedCount: incomingList.length });
-});
+// Tenant-Authenticated Lead Routes (Legacy + Canonical /api/funds/:fundId/leads paths)
+app.get('/api/leads', authenticateTenant, handleGetLeads);
+app.post('/api/leads', authenticateTenant, handleCreateLead);
+app.put('/api/leads/:leadId', authenticateTenant, handleUpdateLead);
+app.post('/api/leads/bulk', authenticateTenant, handleBulkUpsertLeads);
+
+app.get('/api/funds/:fundId/leads', authenticateTenant, handleGetLeads);
+app.post('/api/funds/:fundId/leads', authenticateTenant, handleCreateLead);
+app.put('/api/funds/:fundId/leads/:leadId', authenticateTenant, handleUpdateLead);
+app.post('/api/funds/:fundId/leads/bulk', authenticateTenant, handleBulkUpsertLeads);
 
 // -----------------------------------------------------------------------------
 // MULTI-DAILY LISTING INGESTION & CONTINUOUS SCHEDULER
@@ -1226,7 +1333,7 @@ export function executeAutonomousFeedSweep() {
   return result;
 }
 
-app.get('/api/ingestion/sweeps', (_req, res) => {
+app.get('/api/ingestion/sweeps', authenticateTenant, (_req, res) => {
   const sweeps = PersistentStorage.loadCollection('sweeps', []);
   const deltas = PersistentStorage.loadCollection('deltas', []);
   res.json({
@@ -1236,7 +1343,7 @@ app.get('/api/ingestion/sweeps', (_req, res) => {
   });
 });
 
-app.post('/api/ingestion/trigger-sweep', (_req, res) => {
+app.post('/api/ingestion/trigger-sweep', authenticateTenant, requireRole(['admin', 'partner']), (_req, res) => {
   const result = executeAutonomousFeedSweep();
   res.json({
     status: 'SUCCESS',
@@ -1324,7 +1431,7 @@ app.get('/api/funds/:fundId/integrations/status', authenticateTenant, (req, res)
   });
 });
 
-app.post('/api/funds/:fundId/leads/:leadId/enrich-live', authenticateTenant, async (req, res) => {
+app.post('/api/funds/:fundId/leads/:leadId/enrich-live', authenticateTenant, paidFulfillmentRateLimiter, async (req, res) => {
   const { fundId, leadId } = req.params;
   const lead = req.body.lead || {};
   const companyName = lead.name || req.body.companyName || 'Target Business';
@@ -1388,7 +1495,7 @@ app.post('/api/funds/:fundId/leads/:leadId/enrich-live', authenticateTenant, asy
   });
 });
 
-app.post('/api/funds/:fundId/outreach/direct-mail', authenticateTenant, async (req, res) => {
+app.post('/api/funds/:fundId/outreach/direct-mail', authenticateTenant, paidFulfillmentRateLimiter, async (req, res) => {
   const { fundId } = req.params;
   const {
     leadId,
@@ -1426,6 +1533,144 @@ app.post('/api/funds/:fundId/outreach/direct-mail', authenticateTenant, async (r
   });
 });
 
+// -----------------------------------------------------------------------------
+// SPRINT 9: NVIDIA AUTO-ONTOLOGY SEMANTIC LAYER & MCP ENDPOINTS
+// -----------------------------------------------------------------------------
+app.get('/api/funds/:fundId/ontology/readiness', authenticateTenant, async (req, res) => {
+  const { fundId } = req.params;
+  const readiness = await silverScoutAutoOntology.checkReadiness(fundId);
+  res.json(readiness);
+});
+
+app.get('/api/funds/:fundId/ontology/terms', authenticateTenant, (req, res) => {
+  const q = (req.query?.q as string) || '';
+  const category = req.query?.category as string | undefined;
+  const terms = silverScoutAutoOntology.searchTerms(q, category);
+  res.json({ count: terms.length, terms });
+});
+
+app.get('/api/funds/:fundId/ontology/terms/:termId', authenticateTenant, (req, res) => {
+  res.json(silverScoutAutoOntology.getTerm(req.params.termId));
+});
+
+app.get('/api/funds/:fundId/ontology/terms/:termId/column-attributes', authenticateTenant, (req, res) => {
+  res.json(silverScoutAutoOntology.getTermColumns(req.params.termId));
+});
+
+app.get('/api/funds/:fundId/ontology/terms/:termId/sql-attributes', authenticateTenant, (req, res) => {
+  res.json(silverScoutAutoOntology.getTermSqlAttributes(req.params.termId));
+});
+
+app.get('/api/funds/:fundId/ontology/sql-attributes/:attrId', authenticateTenant, (req, res) => {
+  res.json(silverScoutAutoOntology.getSqlAttribute(req.params.attrId));
+});
+
+app.get('/api/funds/:fundId/ontology/tables/:tableId/details', authenticateTenant, (req, res) => {
+  res.json(silverScoutAutoOntology.describeTable(req.params.tableId));
+});
+
+app.post('/api/funds/:fundId/ontology/question-entity-coverage', authenticateTenant, (req, res) => {
+  const { question } = req.body || {};
+  res.json(silverScoutAutoOntology.checkAnswerable(question || ''));
+});
+
+app.post('/api/funds/:fundId/ontology/validate-sql', authenticateTenant, (req, res) => {
+  const { fundId } = req.params;
+  const { sql } = req.body || {};
+  res.json(silverScoutAutoOntology.validateSql(sql || '', fundId));
+});
+
+app.post('/api/funds/:fundId/ontology/ask', authenticateTenant, async (req, res) => {
+  const { fundId } = req.params;
+  const { question } = req.body || {};
+  const result = await silverScoutAutoOntology.askQuestion(question || '', fundId);
+  res.json(result);
+});
+
+app.post('/api/funds/:fundId/ontology/feedback', authenticateTenant, (req, res) => {
+  const { fundId } = req.params;
+  const actorId = (req as any).user?.uid || 'partner_user';
+  const { term_id, correction_or_note, new_synonym } = req.body || {};
+  const result = silverScoutAutoOntology.recordFeedback(
+    fundId,
+    actorId,
+    term_id || '',
+    correction_or_note || '',
+    new_synonym
+  );
+  res.json(result);
+});
+
+app.get('/api/funds/:fundId/ontology/mcp/tools', authenticateTenant, (_req, res) => {
+  res.json({
+    server: 'nvidia-auto-ontology-silverscout-mcp',
+    protocolVersion: '2025-06-18',
+    tools: autoOntologyMcpServer.getTools()
+  });
+});
+
+app.post('/api/funds/:fundId/ontology/mcp/rpc', authenticateTenant, async (req, res) => {
+  const { fundId } = req.params;
+  const actorId = (req as any).user?.uid || 'mcp_ontology_agent';
+  const rpcResponse = await autoOntologyMcpServer.handleRpc(req.body, fundId, actorId);
+  res.json(rpcResponse);
+});
+
+// Upstream NVIDIA `auto-ontology-mcp` OpenAPI Compatibility Routes
+app.get('/api/readiness', async (req, res) => {
+  const fundId = (req.headers['x-auto-ontology-user-id'] as string) || 'redwood-cap';
+  res.json(await silverScoutAutoOntology.checkReadiness(fundId));
+});
+
+app.get('/api/terms', (req, res) => {
+  const q = (req.query?.q as string) || '';
+  const terms = silverScoutAutoOntology.searchTerms(q);
+  res.json({ count: terms.length, terms });
+});
+
+app.get('/api/terms/:termId', (req, res) => {
+  res.json(silverScoutAutoOntology.getTerm(req.params.termId));
+});
+
+app.get('/api/terms/:termId/column-attributes', (req, res) => {
+  res.json(silverScoutAutoOntology.getTermColumns(req.params.termId));
+});
+
+app.get('/api/terms/:termId/sql-attributes', (req, res) => {
+  res.json(silverScoutAutoOntology.getTermSqlAttributes(req.params.termId));
+});
+
+app.get('/api/sql-attributes/:attrId', (req, res) => {
+  res.json(silverScoutAutoOntology.getSqlAttribute(req.params.attrId));
+});
+
+app.get('/api/exploration/tables/:tableId/details', (req, res) => {
+  res.json(silverScoutAutoOntology.describeTable(req.params.tableId));
+});
+
+app.post('/api/question-entity-coverage', (req, res) => {
+  const { question } = req.body || {};
+  res.json(silverScoutAutoOntology.checkAnswerable(question || ''));
+});
+
+app.post('/api/chat/completions', async (req, res) => {
+  const fundId = (req.headers['x-auto-ontology-user-id'] as string) || 'redwood-cap';
+  let question = req.body?.question;
+  if (!question && Array.isArray(req.body?.messages)) {
+    for (let i = req.body.messages.length - 1; i >= 0; i--) {
+      if (req.body.messages[i]?.role === 'user' && req.body.messages[i]?.content) {
+        question = String(req.body.messages[i].content);
+        break;
+      }
+    }
+  }
+  const result = await silverScoutAutoOntology.askQuestion(
+    question || 'Summarize high conviction acquisition leads',
+    fundId
+  );
+  res.json(result);
+});
+
 // Serve frontend static build if present (e.g. inside Docker container)
 const distPath = path.resolve(process.cwd(), 'dist');
 if (fs.existsSync(distPath)) {
@@ -1443,6 +1688,7 @@ const isTestEnv = process.env.NODE_ENV === 'test' ||
                   process.argv.some(arg => arg.includes('test'));
 
 if (!isTestEnv) {
+  assertProductionSecurityConfig();
   const PORT = process.env.PORT || 3001;
   app.listen(PORT, () => {
     console.log(`Silver Scout Production Control Plane Server listening on port ${PORT}`);

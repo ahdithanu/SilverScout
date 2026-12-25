@@ -42,3 +42,4 @@ When deploying static single-page apps or microservices to Firebase Hosting, loa
 When configuring Firebase Remote Config templates, feature flags, and client SDK fetching, load the `firebase_remote_config_basics` skill.
 When auditing Firestore or Cloud Storage security rules for privilege escalation, data leakage, or role bypasses, load the `firebase_security_rules_auditor` skill.
 When configuring Xcode projects (`.pbxproj`) or adding Swift package dependencies on macOS, load the `xcode_project_setup` skill.
+When querying Private Equity / Search Fund metrics, inspecting certified business terms (`exit_propensity_score`, `permit_drop_velocity`, `ebitda`, `implied_ev_multiple`, `high_conviction_target`), generating/validating tenant-scoped SQL, or using NVIDIA Auto-Ontology MCP tools, load the `auto-ontology` skill.

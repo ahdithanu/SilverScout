@@ -18,6 +18,8 @@ services:
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - CISO_JWT_SECRET=${CISO_JWT_SECRET:-silver-scout-production-zero-trust-secret-key-32ch}
       - SCIM_BEARER_TOKEN=${SCIM_BEARER_TOKEN:-scim-enterprise-zero-trust-secret-key-32ch}
+      - AUTO_ONTOLOGY_API_URL=${AUTO_ONTOLOGY_API_URL:-http://auto-ontology:3000}
+      - SILVER_SCOUT_FUND_ID=${SILVER_SCOUT_FUND_ID:-redwood-cap}
     depends_on:
       postgres:
         condition: service_healthy

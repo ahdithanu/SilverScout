@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 
 /**
  * PERSISTENT VOLUME STORAGE ENGINE FOR DOCKER & ENTERPRISE DEPLOYMENTS
@@ -8,7 +9,8 @@ import path from 'path';
  * and generated IC memos persist across container restarts and Docker volume lifecycles.
  */
 
-const DATA_DIR = process.env.DATA_DIR || path.resolve(process.cwd(), 'data');
+const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const DATA_DIR = process.env.DATA_DIR || path.join(PROJECT_ROOT, 'data');
 
 // Ensure storage directories exist
 if (!fs.existsSync(DATA_DIR)) {

@@ -19,7 +19,14 @@ import { TransactionalOutboxManager } from '../../server/outbox';
 import { validateLLMOutputAgainstFinancialFacts } from '../../server/financialGuard';
 import { AuditProvenanceLedger } from '../../server/auditLedger';
 import { processSendGridWebhookEvent, processHubSpotWebhookEvent, verifySendGridWebhookSignature, verifyHubSpotWebhookSignature } from '../../server/webhooks';
-import { applySecurityHeaders, authenticateTenant, generateSignedJWT } from '../../server/auth';
+import {
+  applySecurityHeaders,
+  authenticateTenant,
+  generateSignedJWT,
+  assertProductionSecurityConfig,
+  createRateLimiter,
+  resetRateLimiters
+} from '../../server/auth';
 import { PersistentStorage } from '../../server/persistentStorage';
 import { executeAutonomousFeedSweep, app } from '../../server/index';
 import { createCheckoutSession, createCustomerPortalSession, verifyStripeWebhookSignature, handleStripeWebhookEvent } from '../../server/billing';
@@ -2853,6 +2860,140 @@ test('End-to-End Control Plane HTTP Routes & Extracted Modal Components', async 
     assert.equal(lobRes.data.receipt.carrier, 'USPS');
     assert.ok(lobRes.data.receipt.trackingNumber);
     assert.ok(lobRes.data.receipt.outboxId);
+  });
+
+  await t.test('Pilot P0: blocks unauthenticated admin minting & enforces production JWT secret + auth gate', async () => {
+    // 1. Even outside production, self-minting admin role without allowlist/pilot key is blocked
+    const adminAttempt = await dispatchRoute('POST', '/api/auth/token', {
+      body: { uid: 'attacker', role: 'admin', fundId: 'redwood-cap' }
+    });
+    assert.equal(adminAttempt.status, 403);
+    assert.equal(adminAttempt.data.error, 'PRIVILEGE_ESCALATION_BLOCKED');
+
+    // 2. Production secret fail-fast check
+    const origNodeEnv = process.env.NODE_ENV;
+    const origSecret = process.env.CISO_JWT_SECRET;
+    const origPilotKey = process.env.PILOT_ACCESS_KEY;
+    try {
+      process.env.NODE_ENV = 'production';
+      delete process.env.CISO_JWT_SECRET;
+      assert.throws(() => assertProductionSecurityConfig(), /FATAL_SECURITY_CONFIG/);
+
+      process.env.CISO_JWT_SECRET = 'prod-super-strong-secret-key-at-least-32-chars-long!';
+      assert.doesNotThrow(() => assertProductionSecurityConfig());
+
+      // 3. In production, unauthenticated /api/auth/token is rejected with 401
+      delete process.env.PILOT_ACCESS_KEY;
+      const unauthProd = await dispatchRoute('POST', '/api/auth/token', {
+        body: { uid: 'guest', role: 'associate', fundId: 'redwood-cap' }
+      });
+      assert.equal(unauthProd.status, 401);
+      assert.equal(unauthProd.data.error, 'AUTH_REQUIRED');
+
+      // 4. With valid PILOT_ACCESS_KEY in production, token minting succeeds
+      process.env.PILOT_ACCESS_KEY = 'pilot-secret-key-2026';
+      const validPilot = await dispatchRoute('POST', '/api/auth/token', {
+        headers: { 'x-pilot-access-key': 'pilot-secret-key-2026' },
+        body: { uid: 'pilot-partner-1', role: 'partner', fundId: 'pilot-fund-1' }
+      });
+      assert.equal(validPilot.status, 200);
+      assert.ok(validPilot.data.token);
+      assert.equal(validPilot.data.fundId, 'pilot-fund-1');
+    } finally {
+      if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = origNodeEnv;
+      if (origSecret === undefined) delete process.env.CISO_JWT_SECRET;
+      else process.env.CISO_JWT_SECRET = origSecret;
+      if (origPilotKey === undefined) delete process.env.PILOT_ACCESS_KEY;
+      else process.env.PILOT_ACCESS_KEY = origPilotKey;
+      resetRateLimiters();
+    }
+  });
+
+  await t.test('Pilot P0: enforces tenant auth & dbManager isolation on /api/leads and /api/ingestion/*', async () => {
+    // Unauthenticated /api/leads & /api/ingestion/* must return 401
+    const unauthLeads = await dispatchRoute('GET', '/api/leads');
+    assert.equal(unauthLeads.status, 401);
+
+    const unauthSweeps = await dispatchRoute('GET', '/api/ingestion/sweeps');
+    assert.equal(unauthSweeps.status, 401);
+
+    // Associate cannot trigger ingestion sweep (requires partner or admin)
+    const forbiddenSweep = await dispatchRoute('POST', '/api/ingestion/trigger-sweep', {
+      headers: { authorization: `Bearer ${associateToken}` }
+    });
+    assert.equal(forbiddenSweep.status, 403);
+
+    // Cross-tenant lead isolation via dbManager
+    const alphaToken = generateSignedJWT({ uid: 'alpha-1', role: 'partner', fundId: 'fund-alpha' });
+    const betaToken = generateSignedJWT({ uid: 'beta-1', role: 'partner', fundId: 'fund-beta' });
+
+    const createAlpha = await dispatchRoute('POST', '/api/funds/fund-alpha/leads', {
+      headers: { authorization: `Bearer ${alphaToken}` },
+      body: {
+        id: 'lead-alpha-isolated-1',
+        name: 'Alpha Isolated Mechanical LLC',
+        industry: 'HVAC',
+        location: 'Austin, TX'
+      }
+    });
+    assert.equal(createAlpha.status, 201);
+    assert.equal(createAlpha.data.lead.fundId, 'fund-alpha');
+
+    // Beta cannot update Alpha's lead
+    const crossUpdate = await dispatchRoute('PUT', '/api/leads/lead-alpha-isolated-1', {
+      headers: { authorization: `Bearer ${betaToken}` },
+      body: { status: 'archived' }
+    });
+    assert.equal(crossUpdate.status, 403);
+    assert.equal(crossUpdate.data.error, 'TENANT_ACCESS_DENIED');
+
+    // Alpha can update its own lead
+    const ownUpdate = await dispatchRoute('PUT', '/api/funds/fund-alpha/leads/lead-alpha-isolated-1', {
+      headers: { authorization: `Bearer ${alphaToken}` },
+      body: { status: 'qualified' }
+    });
+    assert.equal(ownUpdate.status, 200);
+    assert.equal(ownUpdate.data.lead.status, 'qualified');
+  });
+
+  await t.test('Pilot P0: enforces per-tenant sliding-window rate limiting with 429 & Retry-After', () => {
+    const limiter = createRateLimiter({ keyPrefix: 'test_ai_limit', windowMs: 60000, maxRequests: 2 });
+    const makeMockReq = (fundId: string): any => ({ user: { fundId }, params: { fundId }, ip: '127.0.0.1' });
+    const makeMockRes = () => {
+      const headers: Record<string, string> = {};
+      let statusCode = 200;
+      let payload: any = null;
+      return {
+        headers,
+        get statusCode() { return statusCode; },
+        get payload() { return payload; },
+        setHeader(k: string, v: string) { headers[k] = v; },
+        status(c: number) { statusCode = c; return this; },
+        json(d: any) { payload = d; return this; }
+      };
+    };
+
+    let nextCalls = 0;
+    const r1 = makeMockRes();
+    limiter(makeMockReq('fund-rate-a'), r1 as any, () => { nextCalls++; });
+    const r2 = makeMockRes();
+    limiter(makeMockReq('fund-rate-a'), r2 as any, () => { nextCalls++; });
+    assert.equal(nextCalls, 2);
+
+    // 3rd request for fund-rate-a is rate limited (429)
+    const r3 = makeMockRes();
+    limiter(makeMockReq('fund-rate-a'), r3 as any, () => { nextCalls++; });
+    assert.equal(nextCalls, 2);
+    assert.equal(r3.statusCode, 429);
+    assert.equal(r3.payload.error, 'RATE_LIMIT_EXCEEDED');
+    assert.ok(r3.headers['Retry-After']);
+
+    // Different tenant (fund-rate-b) has an independent bucket and succeeds
+    const rOther = makeMockRes();
+    limiter(makeMockReq('fund-rate-b'), rOther as any, () => { nextCalls++; });
+    assert.equal(nextCalls, 3);
+    assert.equal(rOther.statusCode, 200);
   });
 });
 

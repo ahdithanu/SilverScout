@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "nvidia-auto-ontology-silverscout": {
+      "command": "/Users/ahdithebomb/antigravity/Silver-Scout/node_modules/.bin/tsx",
+      "args": [
+        "/Users/ahdithebomb/antigravity/Silver-Scout/server/mcp/autoOntologyMcpServer.ts"
+      ],
+      "env": {
+        "SILVER_SCOUT_FUND_ID": "redwood-cap",
+        "AUTO_ONTOLOGY_API_URL": "http://localhost:3001"
+      }
+    }
+  }
+}

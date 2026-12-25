@@ -1,0 +1,69 @@
+# Full NVIDIA Auto-Ontology + Silver-Scout Stack Override
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.auto-ontology.yml up --build -d
+
+services:
+  auto-ontology-migrate:
+    build:
+      context: https://github.com/NVIDIA/auto-ontology.git#main
+      dockerfile: Dockerfile
+    image: nvidia-auto-ontology:latest
+    container_name: silver-scout-auto-ontology-migrate
+    command: ["migrate"]
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DATABASE: ${POSTGRES_DATABASE:-silverscout}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  auto-ontology-ingestion-service:
+    image: nvidia-auto-ontology:latest
+    container_name: silver-scout-auto-ontology-ingestion
+    restart: unless-stopped
+    command: ["ingestion_service"]
+    ports:
+      - "3002:3002"
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DATABASE: ${POSTGRES_DATABASE:-silverscout}
+      DEFAULT_MODELS_API_KEY: ${DEFAULT_MODELS_API_KEY:-}
+      DEFAULT_MODELS_ENDPOINT: ${DEFAULT_MODELS_ENDPOINT:-https://integrate.api.nvidia.com/v1}
+      DEFAULT_MODELS_MODEL: ${DEFAULT_MODELS_MODEL:-nvidia/nemotron-3.5-lightning-30b-a3b}
+      CONNECTION_STRINGS: ${CONNECTION_STRINGS:-postgresql://postgres:postgres@postgres:5432/silverscout}
+    depends_on:
+      auto-ontology-migrate:
+        condition: service_completed_successfully
+
+  auto-ontology:
+    image: nvidia-auto-ontology:latest
+    container_name: silver-scout-auto-ontology
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DATABASE: ${POSTGRES_DATABASE:-silverscout}
+      INGESTION_SERVICE_URL: http://auto-ontology-ingestion-service:3002
+      DEFAULT_MODELS_API_KEY: ${DEFAULT_MODELS_API_KEY:-}
+      DEFAULT_MODELS_ENDPOINT: ${DEFAULT_MODELS_ENDPOINT:-https://integrate.api.nvidia.com/v1}
+      DEFAULT_MODELS_MODEL: ${DEFAULT_MODELS_MODEL:-nvidia/nemotron-3.5-lightning-30b-a3b}
+      AUTH_SECRET: ${AUTH_SECRET:-change-me-in-production-secret-key}
+      AUTO_ONTOLOGY_ADMIN_PASSWORD: ${AUTO_ONTOLOGY_ADMIN_PASSWORD:-admin123}
+      CONNECTION_STRINGS: ${CONNECTION_STRINGS:-postgresql://postgres:postgres@postgres:5432/silverscout}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      auto-ontology-migrate:
+        condition: service_completed_successfully
+      auto-ontology-ingestion-service:
+        condition: service_started

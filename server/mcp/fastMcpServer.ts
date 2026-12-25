@@ -3,6 +3,7 @@ import { verifyFinancialMultipleSanity } from '../financialGuard';
 import { outboxManager } from '../outbox';
 import { auditLedger } from '../auditLedger';
 import { SalesforceAgentforceConnector } from '../../src/utils/salesforceAgentforce';
+import { autoOntologyMcpServer } from './autoOntologyMcpServer';
 
 export interface McpToolDefinition {
   name: string;
@@ -237,12 +238,17 @@ export class FastMcpServer {
             };
           }
 
-          default:
+          default: {
+            const ontologyToolNames = new Set(autoOntologyMcpServer.getTools().map(t => t.name));
+            if (toolName && ontologyToolNames.has(toolName)) {
+              return autoOntologyMcpServer.handleRpc(request, targetFundId, actorId);
+            }
             return {
               jsonrpc: '2.0',
               id: request.id,
               error: { code: -32601, message: `Unknown MCP tool: ${toolName}` }
             };
+          }
         }
       } catch (err: any) {
         return {

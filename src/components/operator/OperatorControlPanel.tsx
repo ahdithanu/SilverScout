@@ -232,18 +232,12 @@ export const OperatorControlPanel: React.FC<OperatorControlPanelProps> = ({
   const handleCreateDrSnapshot = async () => {
     setDrLoading(true);
     try {
-      // Request partner token for DR snapshot RBAC
-      const tokenRes = await fetch('/api/auth/token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ uid: 'partner-dr-admin', role: 'partner', fundId })
-      });
-      const tokenData = tokenRes.ok ? await tokenRes.json() : { token: '' };
+      const token = await getClientAuthToken(fundId);
       const res = await fetch(`/api/funds/${fundId}/compliance/dr/snapshot`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(tokenData.token ? { Authorization: `Bearer ${tokenData.token}` } : {})
+          ...(token ? { Authorization: `Bearer ${token}` } : {})
         }
       });
       if (res.ok) {
@@ -261,17 +255,12 @@ export const OperatorControlPanel: React.FC<OperatorControlPanelProps> = ({
   const handleRestoreDrSnapshot = async () => {
     setDrLoading(true);
     try {
-      const tokenRes = await fetch('/api/auth/token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ uid: 'partner-dr-admin', role: 'partner', fundId })
-      });
-      const tokenData = tokenRes.ok ? await tokenRes.json() : { token: '' };
+      const token = await getClientAuthToken(fundId);
       const res = await fetch(`/api/funds/${fundId}/compliance/dr/restore`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(tokenData.token ? { Authorization: `Bearer ${tokenData.token}` } : {})
+          ...(token ? { Authorization: `Bearer ${token}` } : {})
         }
       });
       if (res.ok) {

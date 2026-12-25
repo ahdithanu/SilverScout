@@ -9,17 +9,40 @@ const ai = new GoogleGenAI({ apiKey: clientApiKey || 'unconfigured' });
 
 let cachedAuthToken: string | null = null;
 
+export function clearCachedAuthToken(): void {
+  cachedAuthToken = null;
+}
+
 export async function getClientAuthToken(fundId: string = 'redwood-cap'): Promise<string> {
   if (cachedAuthToken) return cachedAuthToken;
   if (typeof window === 'undefined') return '';
   try {
+    let firebaseIdToken: string | undefined;
+    let uid = 'client-analyst';
+    let email: string | undefined;
+    try {
+      const fb = await import('../firebase');
+      if (fb.auth?.currentUser) {
+        firebaseIdToken = await fb.auth.currentUser.getIdToken();
+        uid = fb.auth.currentUser.uid;
+        email = fb.auth.currentUser.email || undefined;
+      }
+    } catch {
+      // Firebase auth not initialized or offline
+    }
+
     const res = await fetch('/api/auth/token', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(firebaseIdToken ? { Authorization: `Bearer ${firebaseIdToken}` } : {})
+      },
       body: JSON.stringify({
-        uid: 'client-analyst',
+        uid,
+        email,
         role: 'associate',
-        fundId
+        fundId,
+        firebaseIdToken
       })
     });
     if (res.ok) {

@@ -71,6 +71,16 @@ export class DatabaseManager {
   }
 
   /**
+   * Ensures initial seed leads exist if collection is empty
+   */
+  public ensureSeeded(initialLeads: Lead[]): void {
+    const allLeads = PersistentStorage.loadCollection<Lead>('leads', []);
+    if (allLeads.length === 0 && initialLeads.length > 0) {
+      PersistentStorage.saveCollection('leads', initialLeads);
+    }
+  }
+
+  /**
    * Multi-Tenant Scoped Lead Query
    */
   public async getLeads(fundId: string): Promise<Lead[]> {
@@ -83,26 +93,108 @@ export class DatabaseManager {
   }
 
   /**
+   * Multi-Tenant Scoped Lead Lookup by ID
+   */
+  public async getLeadById(fundId: string, leadId: string, isGlobalAdmin: boolean = false): Promise<Lead | null> {
+    const allLeads = PersistentStorage.loadCollection<Lead>('leads', []);
+    const found = allLeads.find(l => l.id === leadId);
+    if (!found) return null;
+    const ownerFund = found.fundId || 'redwood-cap';
+    if (!isGlobalAdmin && ownerFund !== fundId) {
+      throw new Error(`TENANT_ACCESS_DENIED: Lead '${leadId}' belongs to another fund`);
+    }
+    return found;
+  }
+
+  /**
    * Multi-Tenant Scoped Lead Upsert with Deduplication Fingerprint
    */
   public async upsertLead(fundId: string, lead: Lead): Promise<Lead> {
     const leadWithFund: Lead = {
       ...lead,
+      id: lead.id || `lead-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
       fundId,
+      createdAt: lead.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
 
     const allLeads = PersistentStorage.loadCollection<Lead>('leads', []);
-    const existingIndex = allLeads.findIndex(l => l.id === lead.id || (l.name.toLowerCase() === lead.name.toLowerCase() && l.fundId === fundId));
+    const existingIndex = allLeads.findIndex(
+      l =>
+        (l.id === leadWithFund.id && (l.fundId || 'redwood-cap') === fundId) ||
+        (l.name.toLowerCase() === leadWithFund.name.toLowerCase() && (l.fundId || 'redwood-cap') === fundId)
+    );
 
     if (existingIndex >= 0) {
-      allLeads[existingIndex] = { ...allLeads[existingIndex], ...leadWithFund };
+      allLeads[existingIndex] = { ...allLeads[existingIndex], ...leadWithFund, fundId };
     } else {
       allLeads.unshift(leadWithFund);
     }
 
     PersistentStorage.saveCollection('leads', allLeads);
     return leadWithFund;
+  }
+
+  /**
+   * Multi-Tenant Scoped Lead Update (Blocks Cross-Tenant Modification)
+   */
+  public async updateLead(
+    fundId: string,
+    leadId: string,
+    updates: Partial<Lead>,
+    isGlobalAdmin: boolean = false
+  ): Promise<Lead | null> {
+    const allLeads = PersistentStorage.loadCollection<Lead>('leads', []);
+    const idx = allLeads.findIndex(l => l.id === leadId);
+    if (idx === -1) return null;
+
+    const ownerFund = allLeads[idx].fundId || 'redwood-cap';
+    if (!isGlobalAdmin && ownerFund !== fundId) {
+      throw new Error(`TENANT_ACCESS_DENIED: Cannot modify lead '${leadId}' belonging to fund '${ownerFund}'`);
+    }
+
+    const updated: Lead = {
+      ...allLeads[idx],
+      ...updates,
+      id: leadId,
+      fundId: ownerFund,
+      updatedAt: new Date().toISOString()
+    };
+    allLeads[idx] = updated;
+    PersistentStorage.saveCollection('leads', allLeads);
+    return updated;
+  }
+
+  /**
+   * Multi-Tenant Scoped Bulk Lead Upsert
+   */
+  public async bulkUpsertLeads(fundId: string, incomingList: Lead[]): Promise<{ totalForFund: number; upsertedCount: number }> {
+    const allLeads = PersistentStorage.loadCollection<Lead>('leads', []);
+    const byId = new Map(allLeads.map(l => [l.id, l]));
+
+    let upsertedCount = 0;
+    for (const item of incomingList) {
+      const id = item.id || `lead-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+      const existing = byId.get(id);
+      if (existing && (existing.fundId || 'redwood-cap') !== fundId) {
+        // Never overwrite another tenant's lead in bulk upsert
+        continue;
+      }
+      byId.set(id, {
+        ...existing,
+        ...item,
+        id,
+        fundId,
+        createdAt: existing?.createdAt || item.createdAt || new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      });
+      upsertedCount += 1;
+    }
+
+    const updatedAll = Array.from(byId.values());
+    PersistentStorage.saveCollection('leads', updatedAll);
+    const totalForFund = updatedAll.filter(l => (l.fundId || 'redwood-cap') === fundId).length;
+    return { totalForFund, upsertedCount };
   }
 
   public async saveLead(fundId: string, lead: Lead): Promise<Lead> {

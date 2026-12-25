@@ -18,7 +18,27 @@ declare global {
   }
 }
 
-const CISO_JWT_SECRET = process.env.CISO_JWT_SECRET || 'silver-scout-production-zero-trust-secret-key-32ch';
+const DEV_FALLBACK_JWT_SECRET = 'silver-scout-production-zero-trust-secret-key-32ch';
+
+export function getJwtSecret(): string {
+  const configured = process.env.CISO_JWT_SECRET;
+  if (process.env.NODE_ENV === 'production') {
+    if (!configured || configured.length < 32 || configured === DEV_FALLBACK_JWT_SECRET) {
+      throw new Error(
+        'FATAL_SECURITY_CONFIG: CISO_JWT_SECRET environment variable must be set to a strong >=32-char secret in production.'
+      );
+    }
+    return configured;
+  }
+  return configured || DEV_FALLBACK_JWT_SECRET;
+}
+
+export function assertProductionSecurityConfig(): void {
+  // Validates CISO_JWT_SECRET immediately on boot in production
+  getJwtSecret();
+}
+
+const CISO_JWT_SECRET = DEV_FALLBACK_JWT_SECRET;
 
 /**
  * Enterprise CISO Security Headers Middleware
@@ -56,7 +76,7 @@ function base64urlDecode(input: string): string {
  */
 export function generateSignedJWT(
   user: Omit<AuthenticatedUser, 'email'> & { email?: string; exp?: number },
-  secret: string = CISO_JWT_SECRET
+  secret: string = getJwtSecret()
 ): string {
   const header = { alg: 'HS256', typ: 'JWT' };
   const payload: AuthenticatedUser = {
@@ -84,7 +104,7 @@ export function generateSignedJWT(
  * Cryptographically verifies an HMAC-SHA256 signed JWT
  * Rejects unsigned, forged, tampered, or expired tokens
  */
-export function verifySignedJWT(token: string, secret: string = CISO_JWT_SECRET): AuthenticatedUser {
+export function verifySignedJWT(token: string, secret: string = getJwtSecret()): AuthenticatedUser {
   if (!token || typeof token !== 'string') {
     throw new Error('Token must be a non-empty string');
   }
@@ -192,6 +212,104 @@ export function requireRole(allowedRoles: UserRole[]) {
       res.status(403).json({
         error: 'INSUFFICIENT_PERMISSIONS',
         message: `Role '${req.user.role}' is not authorized. Required one of: ${allowedRoles.join(', ')}`
+      });
+      return;
+    }
+
+    next();
+  };
+}
+
+/**
+ * Constant-time string comparison for pilot access keys / shared secrets
+ */
+export function safeTimingEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a || '', 'utf-8');
+  const bufB = Buffer.from(b || '', 'utf-8');
+  if (bufA.length !== bufB.length || bufA.length === 0) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Verifies a Firebase ID Token via Google Identity Toolkit when FIREBASE_WEB_API_KEY is set.
+ * Returns verified { uid, email } or null if invalid/unverifiable.
+ */
+export async function verifyFirebaseIdToken(
+  idToken: string
+): Promise<{ uid: string; email: string } | null> {
+  if (!idToken || typeof idToken !== 'string') return null;
+  const webApiKey = process.env.FIREBASE_WEB_API_KEY || process.env.VITE_FIREBASE_API_KEY;
+  if (!webApiKey) return null;
+
+  try {
+    const res = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(webApiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken })
+      }
+    );
+    if (!res.ok) return null;
+    const data: any = await res.json();
+    const fbUser = data?.users?.[0];
+    if (!fbUser?.localId || !fbUser?.email) return null;
+    return { uid: fbUser.localId, email: fbUser.email };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Per-Tenant / Per-IP Sliding-Window Rate Limiter Middleware
+ * Protects high-cost AI inference, paid enrichment (Shovels/Apollo), and Lob USPS fulfillment routes.
+ */
+interface RateLimitBucket {
+  count: number;
+  resetAt: number;
+}
+
+const rateLimitStores = new Map<string, Map<string, RateLimitBucket>>();
+
+export function resetRateLimiters(): void {
+  for (const store of rateLimitStores.values()) {
+    store.clear();
+  }
+}
+
+export function createRateLimiter(options: {
+  keyPrefix: string;
+  windowMs: number;
+  maxRequests: number;
+}) {
+  const store = new Map<string, RateLimitBucket>();
+  rateLimitStores.set(options.keyPrefix, store);
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const tenantKey = req.user?.fundId || req.params?.fundId || req.ip || 'anonymous';
+    const bucketKey = `${options.keyPrefix}:${tenantKey}`;
+    const now = Date.now();
+
+    let bucket = store.get(bucketKey);
+    if (!bucket || now >= bucket.resetAt) {
+      bucket = { count: 0, resetAt: now + options.windowMs };
+      store.set(bucketKey, bucket);
+    }
+
+    bucket.count += 1;
+    const remaining = Math.max(0, options.maxRequests - bucket.count);
+    const resetSeconds = Math.ceil((bucket.resetAt - now) / 1000);
+
+    res.setHeader('X-RateLimit-Limit', String(options.maxRequests));
+    res.setHeader('X-RateLimit-Remaining', String(remaining));
+    res.setHeader('X-RateLimit-Reset', String(resetSeconds));
+
+    if (bucket.count > options.maxRequests) {
+      res.setHeader('Retry-After', String(resetSeconds));
+      res.status(429).json({
+        error: 'RATE_LIMIT_EXCEEDED',
+        message: `Rate limit exceeded for '${options.keyPrefix}'. Try again in ${resetSeconds}s.`,
+        retryAfterSeconds: resetSeconds
       });
       return;
     }

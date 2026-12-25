@@ -153,7 +153,8 @@ import {
   DigitalHealthScan,
   generateOutreachSequence,
   OutreachSequence,
-  enrichBusinessSpecificIntel
+  enrichBusinessSpecificIntel,
+  getClientAuthToken
 } from './services/geminiService';
 import { REGISTRY_DATASETS, generateRegistryBatch } from './services/registryIngestionService';
 
@@ -332,11 +333,17 @@ export default function App() {
 
   const syncLeadToDockerStorage = (lead: Lead) => {
     try {
-      fetch(`/api/leads/${encodeURIComponent(lead.id)}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(lead)
-      }).catch(() => {});
+      const fundId = profile?.fundId || lead.fundId || 'redwood-cap';
+      getClientAuthToken(fundId).then((token) => {
+        fetch(`/api/funds/${encodeURIComponent(fundId)}/leads/${encodeURIComponent(lead.id)}`, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {})
+          },
+          body: JSON.stringify(lead)
+        }).catch(() => {});
+      });
     } catch (_) {}
   };
 
@@ -1180,7 +1187,13 @@ export default function App() {
   // Leads Sync & Docker Volume Hydration
   useEffect(() => {
     if (!user || user.uid.startsWith('demo-')) {
-      fetch('/api/leads')
+      const fundId = profile?.fundId || 'redwood-cap';
+      getClientAuthToken(fundId)
+        .then((token) =>
+          fetch(`/api/funds/${encodeURIComponent(fundId)}/leads`, {
+            headers: token ? { Authorization: `Bearer ${token}` } : {}
+          })
+        )
         .then(res => res.ok ? res.json() : null)
         .then(data => {
           if (data && Array.isArray(data.leads) && data.leads.length > 0) {
@@ -1291,11 +1304,17 @@ export default function App() {
       }
     }
     if (!user || user.uid.startsWith('demo-')) {
-      fetch('/api/leads/bulk', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ leads: newLeads })
-      }).catch(() => {});
+      const fundId = profile?.fundId || 'redwood-cap';
+      getClientAuthToken(fundId).then((token) => {
+        fetch(`/api/funds/${encodeURIComponent(fundId)}/leads/bulk`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {})
+          },
+          body: JSON.stringify({ leads: newLeads })
+        }).catch(() => {});
+      });
     }
     setLeads(prev => [...newLeads, ...prev]);
     if (newLeads.length > 0) {

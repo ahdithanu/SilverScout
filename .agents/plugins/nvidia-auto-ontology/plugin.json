@@ -1,0 +1,12 @@
+{
+  "name": "nvidia-auto-ontology-silverscout",
+  "author": {
+    "name": "Silver-Scout + NVIDIA Auto-Ontology",
+    "url": "https://github.com/NVIDIA/auto-ontology"
+  },
+  "homepage": "https://github.com/NVIDIA/auto-ontology",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/NVIDIA/auto-ontology.git"
+  }
+}
