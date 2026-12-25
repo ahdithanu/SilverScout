@@ -100,6 +100,9 @@ import { ArchiveLeadModal } from './components/modals/ArchiveLeadModal';
 import { ICMemoDetailModal } from './components/modals/ICMemoDetailModal';
 import { LOIGeneratorModal } from './components/modals/LOIGeneratorModal';
 import { FinancialDocParserModal } from './components/modals/FinancialDocParserModal';
+import { DiligenceTrackerModal } from './components/modals/DiligenceTrackerModal';
+import { BrokerCrmPanel } from './components/brokers/BrokerCrmPanel';
+import { exportPipelineToCsv, exportLboModelToExcelXml, triggerBrowserDownload } from './utils/exportWorkbooks';
 import { SubscriptionTier, SUBSCRIPTION_PLANS } from './utils/billing';
 import { FacilityImage } from './components/common/FacilityImage';
 import { DataProvenanceBanner } from './components/common/DataProvenanceBanner';
@@ -239,8 +242,9 @@ export default function App() {
     }
   };
   const [activeTab, setActiveTab] = useState<
-    'dashboard' | 'ingestion' | 'intelligence' | 'ontology' | 'graph-rag' | 'territory' | 'analytics' | 'outreach' | 'operator' | 'settings' | 'eval-lab'
+    'dashboard' | 'ingestion' | 'intelligence' | 'ontology' | 'graph-rag' | 'territory' | 'analytics' | 'brokers' | 'outreach' | 'operator' | 'settings' | 'eval-lab'
   >('dashboard');
+  const [diligenceModalLead, setDiligenceModalLead] = useState<Lead | null>(null);
   const [selectedLead, setSelectedLead] = useState<Lead | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [useThinkingMode, setUseThinkingMode] = useState(false);
@@ -2080,6 +2084,16 @@ export default function App() {
           >
             <Send className="h-4 w-4" />
             Outreach Trigger
+          </button>
+          <button 
+            onClick={() => setActiveTab('brokers')}
+            className={cn(
+              "flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors",
+              activeTab === 'brokers' ? "bg-emerald-50 text-emerald-700 font-semibold" : "text-zinc-600 hover:bg-zinc-50"
+            )}
+          >
+            <HeartHandshake className="h-4 w-4 text-emerald-600" />
+            Brokers & Advisors CRM
           </button>
           <button 
             onClick={() => setActiveTab('operator')}
@@ -4096,6 +4110,12 @@ export default function App() {
             </div>
           )}
 
+          {activeTab === 'brokers' && (
+            <div className="mx-auto max-w-5xl space-y-8">
+              <BrokerCrmPanel fundId={profile?.fundId || 'redwood-cap'} />
+            </div>
+          )}
+
           {activeTab === 'operator' && (
             <div className="mx-auto max-w-4xl space-y-8">
               <OperatorControlPanel selectedLead={selectedLead} />
@@ -5498,6 +5518,34 @@ export default function App() {
                     Draft Non-Binding LOI
                   </Button>
                   <Button 
+                    className="flex-1 gap-2 bg-blue-700 text-white hover:bg-blue-800 font-bold"
+                    onClick={() => setDiligenceModalLead(selectedLead)}
+                  >
+                    <FileSpreadsheet className="h-4 w-4" />
+                    Due Diligence (DRL)
+                  </Button>
+                  <Button 
+                    className="flex-1 gap-2 bg-emerald-800 text-white hover:bg-emerald-900 font-bold"
+                    onClick={() => {
+                      const ebitdaVal = selectedLead.ebitda || Math.round((selectedLead.valuationEstimate || 3000000) / 4.5);
+                      const xml = exportLboModelToExcelXml(selectedLead, {
+                        purchasePrice: selectedLead.valuationEstimate || ebitdaVal * 4.5,
+                        ebitda: ebitdaVal,
+                        addBacksTotal: 0,
+                        seniorDebtPercent: 75,
+                        interestRate: 10.5,
+                        holdYears: 5,
+                        exitMultiple: 5.5,
+                        revenueGrowth: 6
+                      });
+                      const safeName = selectedLead.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+                      triggerBrowserDownload(`${safeName}-lbo-model.xls`, xml, 'application/vnd.ms-excel');
+                    }}
+                  >
+                    <Download className="h-4 w-4" />
+                    Export LBO (.xls)
+                  </Button>
+                  <Button 
                     className="flex-1 gap-2 bg-emerald-700 text-white hover:bg-emerald-800 font-bold"
                     onClick={() => setIcTeaserLead(selectedLead)}
                   >
@@ -5563,6 +5611,13 @@ export default function App() {
 
       {/* LP & Lender Executive Pitch Deck Modal */}
       <LenderPitchDeckModal lead={pitchDeckLead} onClose={() => setPitchDeckLead(null)} />
+
+      {/* Post-LOI Due Diligence Request List (DRL) & Data Room Tracker Modal */}
+      <DiligenceTrackerModal
+        lead={diligenceModalLead}
+        fundId={profile?.fundId || 'redwood-cap'}
+        onClose={() => setDiligenceModalLead(null)}
+      />
 
       {/* LP Equity Syndication & Waterfall Modeler Modal */}
       <SyndicationModelerModal isOpen={isSyndicationModalOpen} onClose={() => setIsSyndicationModalOpen(false)} />

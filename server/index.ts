@@ -11,7 +11,8 @@ import {
   processSendGridWebhookEvent,
   processHubSpotWebhookEvent,
   verifySendGridWebhookSignature,
-  verifyHubSpotWebhookSignature
+  verifyHubSpotWebhookSignature,
+  processInboundSellerReply
 } from './webhooks';
 import {
   applySecurityHeaders,
@@ -46,6 +47,9 @@ import { autoOntologyMcpServer } from './mcp/autoOntologyMcpServer';
 import { silverScoutAutoOntology } from './ontology/autoOntologyEngine';
 import { soc2AndDrEngine } from './compliance/soc2AndDrEngine';
 import { liveIntegrations } from './integrations/liveProviders';
+import { drlEngine } from './diligence/drlEngine';
+import { brokerCrm } from './brokers/brokerCrm';
+import { dailyDigestEngine } from './digest/dailyDigestEngine';
 
 dotenv.config();
 
@@ -1534,6 +1538,119 @@ app.post('/api/funds/:fundId/outreach/direct-mail', authenticateTenant, paidFulf
 });
 
 // -----------------------------------------------------------------------------
+// POST-LOI DUE DILIGENCE REQUEST LIST (DRL) & DATA ROOM TRACKER
+// -----------------------------------------------------------------------------
+app.get('/api/funds/:fundId/deals/:leadId/diligence', authenticateTenant, (req, res) => {
+  const { fundId, leadId } = req.params;
+  const summary = drlEngine.getOrInitializeChecklist(fundId, leadId);
+  res.json(summary);
+});
+
+app.put('/api/funds/:fundId/deals/:leadId/diligence/:itemId', authenticateTenant, (req, res) => {
+  const { fundId, leadId, itemId } = req.params;
+  try {
+    const summary = drlEngine.updateItem(
+      fundId,
+      leadId,
+      itemId,
+      req.body || {},
+      req.user?.uid || 'associate'
+    );
+    res.json(summary);
+  } catch (err: any) {
+    res.status(404).json({ error: err.message });
+  }
+});
+
+app.post('/api/funds/:fundId/deals/:leadId/diligence', authenticateTenant, (req, res) => {
+  const { fundId, leadId } = req.params;
+  const { title, category, priority, assignee, notes } = req.body || {};
+  if (!title) {
+    return res.status(400).json({ error: 'Diligence item title is required' });
+  }
+  const summary = drlEngine.addCustomItem(
+    fundId,
+    leadId,
+    { title, category, priority, assignee, notes },
+    req.user?.uid || 'associate'
+  );
+  res.status(201).json(summary);
+});
+
+// -----------------------------------------------------------------------------
+// INBOUND SELLER REPLY WEBHOOK (AUTO-PAUSE CADENCE + PARTNER SLACK/OUTBOX ALERT)
+// -----------------------------------------------------------------------------
+app.post('/api/funds/:fundId/webhooks/inbound-reply', authenticateTenant, async (req, res) => {
+  const { fundId } = req.params;
+  const { fromEmail, subject, bodyText, provider } = req.body || {};
+  if (!fromEmail) {
+    return res.status(400).json({ error: 'fromEmail is required' });
+  }
+  const resolution = await processInboundSellerReply({
+    fundId,
+    fromEmail,
+    subject: subject || 'Re: Confidential Acquisition Inquiry',
+    bodyText: bodyText || '',
+    provider: provider || 'sendgrid_inbound'
+  });
+  res.json({ status: 'PROCESSED', ...resolution });
+});
+
+// -----------------------------------------------------------------------------
+// BROKER & INTERMEDIARY CRM (DEAL-SOURCE ATTRIBUTION)
+// -----------------------------------------------------------------------------
+app.get('/api/funds/:fundId/brokers', authenticateTenant, (req, res) => {
+  const { fundId } = req.params;
+  res.json(brokerCrm.listBrokers(fundId));
+});
+
+app.post('/api/funds/:fundId/brokers', authenticateTenant, (req, res) => {
+  const { fundId } = req.params;
+  const { name, firm } = req.body || {};
+  if (!name || !firm) {
+    return res.status(400).json({ error: 'Broker name and firm are required' });
+  }
+  const broker = brokerCrm.createBroker(fundId, req.body, req.user?.uid || 'associate');
+  res.status(201).json({ status: 'SUCCESS', broker });
+});
+
+app.put('/api/funds/:fundId/brokers/:brokerId', authenticateTenant, (req, res) => {
+  const { fundId, brokerId } = req.params;
+  try {
+    const broker = brokerCrm.updateBroker(fundId, brokerId, req.body || {}, req.user?.uid || 'associate');
+    if (!broker) {
+      return res.status(404).json({ error: `Broker '${brokerId}' not found` });
+    }
+    res.json({ status: 'SUCCESS', broker });
+  } catch (err: any) {
+    if (err.message?.startsWith('TENANT_ACCESS_DENIED')) {
+      return res.status(403).json({ error: 'TENANT_ACCESS_DENIED', message: err.message });
+    }
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// -----------------------------------------------------------------------------
+// DAILY PARTNER DEAL DIGEST (SCHEDULED BRIEF & ON-DEMAND DISPATCH)
+// -----------------------------------------------------------------------------
+app.get('/api/funds/:fundId/digest/daily', authenticateTenant, async (req, res) => {
+  const { fundId } = req.params;
+  const digest = await dailyDigestEngine.generateDigest(fundId);
+  res.json(digest);
+});
+
+app.post(
+  '/api/funds/:fundId/digest/daily/send',
+  authenticateTenant,
+  requireRole(['admin', 'partner']),
+  async (req, res) => {
+    const { fundId } = req.params;
+    const result = await dailyDigestEngine.sendDailyDigest(fundId, req.user?.uid || 'partner');
+    res.json({ status: 'SENT', ...result });
+  }
+);
+
+// -----------------------------------------------------------------------------
 // SPRINT 9: NVIDIA AUTO-ONTOLOGY SEMANTIC LAYER & MCP ENDPOINTS
 // -----------------------------------------------------------------------------
 app.get('/api/funds/:fundId/ontology/readiness', authenticateTenant, async (req, res) => {
@@ -1703,6 +1820,16 @@ if (!isTestEnv) {
         console.error('[Continuous Ingestion Daemon] Sweep failed:', err);
       }
     }, FOUR_HOURS_MS);
+
+    // Optional Daily Partner Deal Digest Scheduler (every 24h when ENABLE_DAILY_DIGEST_CRON=true)
+    if (process.env.ENABLE_DAILY_DIGEST_CRON === 'true') {
+      const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+      setInterval(() => {
+        dailyDigestEngine
+          .sendDailyDigest('redwood-cap', 'daily-digest-cron')
+          .catch(err => console.error('[Daily Digest Cron] Failed:', err));
+      }, ONE_DAY_MS);
+    }
 
     // Initial boot sweep after 10s delay to hydrate fresh marketplace listings
     setTimeout(() => {

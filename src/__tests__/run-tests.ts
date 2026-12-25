@@ -44,6 +44,9 @@ import { ArchiveLeadModal } from '../components/modals/ArchiveLeadModal';
 import { ICMemoDetailModal } from '../components/modals/ICMemoDetailModal';
 import { LOIGeneratorModal } from '../components/modals/LOIGeneratorModal';
 import { FinancialDocParserModal } from '../components/modals/FinancialDocParserModal';
+import { DiligenceTrackerModal } from '../components/modals/DiligenceTrackerModal';
+import { BrokerCrmPanel } from '../components/brokers/BrokerCrmPanel';
+import { exportPipelineToCsv, exportLboModelToExcelXml } from '../utils/exportWorkbooks';
 import { SUBSCRIPTION_PLANS } from '../utils/billing';
 import { calculateSyndicationWaterfall } from '../utils/waterfall';
 import { getTradeCoreServices, getPhoneAreaCode, getStateCode, enrichBusinessSpecificIntel, auditCimWithArgon, callBackendAiProxy } from '../services/geminiService';
@@ -2994,6 +2997,235 @@ test('End-to-End Control Plane HTTP Routes & Extracted Modal Components', async 
     limiter(makeMockReq('fund-rate-b'), rOther as any, () => { nextCalls++; });
     assert.equal(nextCalls, 3);
     assert.equal(rOther.statusCode, 200);
+  });
+
+  await t.test('Feature #1: DatabaseManager executes parameterized PostgreSQL SQL queries when SQL executor is active', async () => {
+    const executedSql: Array<{ sql: string; params?: any[] }> = [];
+    const mockExecutor = {
+      async query(sql: string, params?: any[]) {
+        executedSql.push({ sql, params });
+        if (sql.includes('SELECT id, fund_id')) {
+          return {
+            rows: [
+              {
+                id: 'pg-lead-1',
+                fund_id: 'pg-fund',
+                name: 'Postgres Mechanical Corp',
+                industry: 'HVAC',
+                location: 'Denver, CO',
+                status: 'qualified',
+                revenue: 5200000,
+                ebitda: 1100000,
+                lead_payload: { id: 'pg-lead-1', fundId: 'pg-fund', name: 'Postgres Mechanical Corp' }
+              }
+            ]
+          };
+        }
+        return { rows: [] };
+      }
+    };
+
+    try {
+      dbManager.setSqlExecutor(mockExecutor, 'postgresql');
+      assert.equal(dbManager.getStatus().sqlExecutorActive, true);
+      assert.equal(dbManager.getStatus().engine, 'postgresql');
+
+      const migRes = await dbManager.runMigrations();
+      assert.equal(migRes.executedOnSql, true);
+
+      await dbManager.upsertLead('pg-fund', {
+        id: 'pg-lead-1',
+        fundId: 'pg-fund',
+        name: 'Postgres Mechanical Corp',
+        industry: 'HVAC',
+        location: 'Denver, CO',
+        registrationDate: '2001-01-01',
+        agentName: 'John Smith',
+        isCorporateAgent: false,
+        permitVolume2023_2025: 40,
+        permitVolume2026: 20,
+        permitDrop: 50,
+        lastDigitalPostDate: '2021',
+        reviewVelocity: 0.4,
+        status: 'qualified'
+      });
+      assert.ok(executedSql.some(q => q.sql.includes('INSERT INTO leads') && q.params?.[1] === 'pg-fund'));
+
+      const rows = await dbManager.getLeads('pg-fund');
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].name, 'Postgres Mechanical Corp');
+      assert.ok(executedSql.some(q => q.sql.includes('WHERE fund_id = $1') && q.params?.[0] === 'pg-fund'));
+    } finally {
+      dbManager.setSqlExecutor(null);
+    }
+  });
+
+  await t.test('Feature #2: Post-LOI Due Diligence Request List (DRL) initializes, tracks statuses, and rolls up red flags', async () => {
+    assert.equal(typeof DiligenceTrackerModal, 'function');
+    const uniqueLeadId = `lead-drl-${Date.now()}`;
+    const getRes = await dispatchRoute('GET', `/api/funds/redwood-cap/deals/${uniqueLeadId}/diligence`, {
+      headers: { authorization: `Bearer ${associateToken}` }
+    });
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.data.totalItems, 15);
+
+    const firstId = getRes.data.items[0].id;
+    const secondId = getRes.data.items[1].id;
+
+    const verifyRes = await dispatchRoute('PUT', `/api/funds/redwood-cap/deals/${uniqueLeadId}/diligence/${firstId}`, {
+      headers: { authorization: `Bearer ${associateToken}` },
+      body: { status: 'VERIFIED' }
+    });
+    assert.equal(verifyRes.status, 200);
+    assert.equal(verifyRes.data.verifiedCount, 1);
+
+    const redFlagRes = await dispatchRoute('PUT', `/api/funds/redwood-cap/deals/${uniqueLeadId}/diligence/${secondId}`, {
+      headers: { authorization: `Bearer ${associateToken}` },
+      body: { status: 'RED_FLAG', notes: 'Top customer represents 44% of revenue' }
+    });
+    assert.equal(redFlagRes.status, 200);
+    assert.equal(redFlagRes.data.redFlagCount, 1);
+
+    const addCustom = await dispatchRoute('POST', `/api/funds/redwood-cap/deals/${uniqueLeadId}/diligence`, {
+      headers: { authorization: `Bearer ${associateToken}` },
+      body: { title: 'Phase I Environmental Site Assessment', category: 'LEGAL_CORPORATE', priority: 'HIGH' }
+    });
+    assert.equal(addCustom.status, 201);
+    assert.equal(addCustom.data.totalItems, 16);
+  });
+
+  await t.test('Feature #3: Inbound Seller Reply auto-pauses active cadence, advances stage, and dispatches partner alert', async () => {
+    // Seed a lead with an active cadence
+    await dispatchRoute('POST', '/api/funds/redwood-cap/leads', {
+      headers: { authorization: `Bearer ${partnerToken}` },
+      body: {
+        id: 'lead-reply-test-1',
+        name: 'Summit Commercial Plumbing',
+        industry: 'Plumbing',
+        location: 'Reno, NV',
+        email: 'founder@summitplumbing.example.com',
+        status: 'qualified',
+        cadence: {
+          cadenceId: 'cad-1',
+          presetName: '30-Day Owner Sequence',
+          enrolledAt: new Date().toISOString(),
+          currentStepIndex: 1,
+          status: 'active',
+          nextStepDueAt: new Date().toISOString(),
+          steps: []
+        }
+      }
+    });
+
+    const replyRes = await dispatchRoute('POST', '/api/funds/redwood-cap/webhooks/inbound-reply', {
+      headers: { authorization: `Bearer ${associateToken}` },
+      body: {
+        fromEmail: 'founder@summitplumbing.example.com',
+        subject: 'Re: Confidential Succession Inquiry',
+        bodyText: 'Thanks for reaching out. Open to a 15-minute call Thursday afternoon.'
+      }
+    });
+    assert.equal(replyRes.status, 200);
+    assert.equal(replyRes.data.matched, true);
+    assert.equal(replyRes.data.cadencePaused, true);
+    assert.equal(replyRes.data.stageAdvancedTo, 'contacted');
+    assert.equal(replyRes.data.alertDispatched.delivered, true);
+
+    const refreshed = await dbManager.getLeadById('redwood-cap', 'lead-reply-test-1');
+    assert.equal(refreshed?.cadence?.status, 'replied');
+    assert.equal(refreshed?.status, 'contacted');
+  });
+
+  await t.test('Feature #4: Excel (.xls) LBO Workbook and RFC-4180 Pipeline CSV Exporters', () => {
+    const sampleLead: Lead = {
+      id: 'exp-1',
+      fundId: 'redwood-cap',
+      name: 'Precision HVAC, Inc.',
+      industry: 'HVAC',
+      location: 'Sacramento, CA',
+      registrationDate: '1998-05-01',
+      agentName: 'Jane Doe',
+      isCorporateAgent: false,
+      permitVolume2023_2025: 50,
+      permitVolume2026: 22,
+      permitDrop: 56,
+      lastDigitalPostDate: '2021',
+      reviewVelocity: 0.3,
+      exitPropensityScore: 9.1,
+      valuationEstimate: 4500000,
+      revenue: 5000000,
+      ebitda: 1000000,
+      profitMargin: 20,
+      status: 'qualified'
+    };
+
+    const csv = exportPipelineToCsv([sampleLead]);
+    assert.ok(csv.includes('Company Name'));
+    assert.ok(csv.includes('"Precision HVAC, Inc."'));
+    assert.ok(csv.includes('BENCHMARK_ESTIMATE'));
+
+    const excelXml = exportLboModelToExcelXml(sampleLead, {
+      purchasePrice: 4500000,
+      ebitda: 1000000,
+      addBacksTotal: 100000,
+      seniorDebtPercent: 75,
+      interestRate: 10.5,
+      holdYears: 5,
+      exitMultiple: 5.5,
+      revenueGrowth: 6
+    });
+    assert.ok(excelXml.includes('<?mso-application progid="Excel.Sheet"?>'));
+    assert.ok(excelXml.includes('ss:Name="Executive Summary"'));
+    assert.ok(excelXml.includes('ss:Name="Sources and Uses"'));
+    assert.ok(excelXml.includes('ss:Name="5-Year Debt Schedule"'));
+  });
+
+  await t.test('Feature #5: Broker & Intermediary CRM enforces tenant isolation and computes deal attribution', async () => {
+    assert.equal(typeof BrokerCrmPanel, 'function');
+    const listRes = await dispatchRoute('GET', '/api/funds/redwood-cap/brokers', {
+      headers: { authorization: `Bearer ${associateToken}` }
+    });
+    assert.equal(listRes.status, 200);
+    assert.ok(listRes.data.totalBrokers >= 2);
+    assert.ok(listRes.data.conversionRatePct > 0);
+
+    const createRes = await dispatchRoute('POST', '/api/funds/redwood-cap/brokers', {
+      headers: { authorization: `Bearer ${associateToken}` },
+      body: { name: 'Claire Sterling', firm: 'Sierra M&A Group', region: 'Nevada', dealsSentCount: 5, loisSubmittedCount: 1 }
+    });
+    assert.equal(createRes.status, 201);
+    const createdId = createRes.data.broker.id;
+
+    // Cross-tenant broker update must fail with 403
+    const otherFundToken = generateSignedJWT({ uid: 'rival-1', role: 'partner', fundId: 'rival-fund' });
+    const crossRes = await dispatchRoute('PUT', `/api/funds/rival-fund/brokers/${createdId}`, {
+      headers: { authorization: `Bearer ${otherFundToken}` },
+      body: { notes: 'Unauthorized edit' }
+    });
+    assert.equal(crossRes.status, 403);
+  });
+
+  await t.test('Feature #6: Daily Partner Deal Digest generates morning brief and enforces partner RBAC on send', async () => {
+    const getDigest = await dispatchRoute('GET', '/api/funds/redwood-cap/digest/daily', {
+      headers: { authorization: `Bearer ${associateToken}` }
+    });
+    assert.equal(getDigest.status, 200);
+    assert.ok(getDigest.data.markdownBrief.includes('SilverScout Daily Partner Brief'));
+    assert.ok(Array.isArray(getDigest.data.openDiligenceRedFlags));
+
+    // Associate blocked from sending partner digest
+    const assocSend = await dispatchRoute('POST', '/api/funds/redwood-cap/digest/daily/send', {
+      headers: { authorization: `Bearer ${associateToken}` }
+    });
+    assert.equal(assocSend.status, 403);
+
+    // Partner succeeds in dispatching daily digest
+    const partnerSend = await dispatchRoute('POST', '/api/funds/redwood-cap/digest/daily/send', {
+      headers: { authorization: `Bearer ${partnerToken}` }
+    });
+    assert.equal(partnerSend.status, 200);
+    assert.equal(partnerSend.data.status, 'SENT');
+    assert.equal(partnerSend.data.delivery.delivered, true);
   });
 });
 

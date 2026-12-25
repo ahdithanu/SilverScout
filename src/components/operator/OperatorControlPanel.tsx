@@ -39,10 +39,12 @@ export const OperatorControlPanel: React.FC<OperatorControlPanelProps> = ({
   onResumeDeal
 }) => {
   const fundId = config.fundId || 'redwood-cap';
-  const [activeTab, setActiveTab] = useState<'config' | 'execution' | 'outbox' | 'mcp' | 'soc2-dr' | 'ledger' | 'logs'>('config');
+  const [activeTab, setActiveTab] = useState<'config' | 'execution' | 'outbox' | 'mcp' | 'soc2-dr' | 'digest' | 'ledger' | 'logs'>('config');
   const [outageSimulated, setOutageSimulated] = useState<boolean>(false);
   const [dlqReplayed, setDlqReplayed] = useState<boolean>(false);
   const [drainingOutbox, setDrainingOutbox] = useState<boolean>(false);
+  const [dailyDigest, setDailyDigest] = useState<any>(null);
+  const [digestDispatchStatus, setDigestDispatchStatus] = useState<string | null>(null);
 
   // Live Control Plane Telemetry States
   const [dbStatus, setDbStatus] = useState<any>({
@@ -274,6 +276,43 @@ export const OperatorControlPanel: React.FC<OperatorControlPanelProps> = ({
     }
   };
 
+  const handleLoadDailyDigest = async () => {
+    try {
+      const token = await getClientAuthToken(fundId);
+      const res = await fetch(`/api/funds/${encodeURIComponent(fundId)}/digest/daily`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
+      });
+      if (res.ok) {
+        setDailyDigest(await res.json());
+      }
+    } catch (err) {
+      console.error('Failed to load daily digest:', err);
+    }
+  };
+
+  const handleSendDailyDigest = async () => {
+    setDigestDispatchStatus('Dispatching...');
+    try {
+      const token = await getClientAuthToken(fundId);
+      const res = await fetch(`/api/funds/${encodeURIComponent(fundId)}/digest/daily/send`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {})
+        }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setDailyDigest(data.digest);
+        setDigestDispatchStatus(`Sent via ${data.delivery?.channel || 'OUTBOX_ALERT'}`);
+      } else {
+        setDigestDispatchStatus('Partner or Admin role required to broadcast digest');
+      }
+    } catch (err) {
+      setDigestDispatchStatus('Failed to send digest');
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-zinc-200 pb-4">
@@ -294,6 +333,7 @@ export const OperatorControlPanel: React.FC<OperatorControlPanelProps> = ({
             { id: 'outbox', label: 'Durable Outbox' },
             { id: 'mcp', label: 'FastMCP & CRM' },
             { id: 'soc2-dr', label: 'SOC 2 & DR' },
+            { id: 'digest', label: 'Daily Digest' },
             { id: 'ledger', label: 'SHA-256 Ledger' },
             { id: 'logs', label: 'Observability' }
           ].map((tab) => (
@@ -655,6 +695,50 @@ export const OperatorControlPanel: React.FC<OperatorControlPanelProps> = ({
                 <p className="text-[11px]">Digest Verified: {String(drRestoreStatus.digestVerified)} • Restored Leads: {drRestoreStatus.counts?.leads ?? 0} • RTO: {drRestoreStatus.rtoMs}ms</p>
               </div>
               <CheckCircle2 className="h-5 w-5 text-emerald-600 shrink-0" />
+            </div>
+          )}
+        </div>
+      )}
+
+      {activeTab === 'digest' && (
+        <div className="rounded-xl border border-zinc-200 bg-white p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b pb-3">
+            <div>
+              <h3 className="font-bold text-sm text-zinc-900">Daily Partner Deal Digest (Morning Brief)</h3>
+              <p className="text-xs text-zinc-500">
+                Aggregates high-propensity targets, cadence tasks due today, stalled deals (&gt;14d), and open DD red flags
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={handleLoadDailyDigest}
+                className="px-3 py-1.5 rounded-lg text-xs font-bold bg-zinc-100 text-zinc-700 hover:bg-zinc-200"
+              >
+                Refresh Preview
+              </button>
+              <button
+                onClick={handleSendDailyDigest}
+                className="px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 text-white hover:bg-emerald-700 flex items-center gap-1.5"
+              >
+                <Send className="h-3.5 w-3.5" />
+                Send Partner Digest Now
+              </button>
+            </div>
+          </div>
+
+          {digestDispatchStatus && (
+            <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-900">
+              {digestDispatchStatus}
+            </div>
+          )}
+
+          {dailyDigest ? (
+            <pre className="rounded-xl border border-zinc-200 bg-zinc-50 p-4 font-mono text-xs text-zinc-800 whitespace-pre-wrap leading-relaxed max-h-[380px] overflow-y-auto">
+              {dailyDigest.markdownBrief}
+            </pre>
+          ) : (
+            <div className="text-center py-8 text-xs text-zinc-500">
+              Click <strong>Refresh Preview</strong> to generate today&apos;s Partner Deal Digest for <code>{fundId}</code>.
             </div>
           )}
         </div>
