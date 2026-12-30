@@ -1803,8 +1803,9 @@ export { app };
 const isTestEnv = process.env.NODE_ENV === 'test' || 
                   process.env.npm_lifecycle_event === 'test' ||
                   process.argv.some(arg => arg.includes('test'));
+const isServerless = Boolean(process.env.VERCEL);
 
-if (!isTestEnv) {
+if (!isTestEnv && !isServerless) {
   assertProductionSecurityConfig();
   const PORT = process.env.PORT || 3001;
   app.listen(PORT, () => {

@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
-    "build": "vite build",
+    "build": "vite build && npm run build:api",
+    "build:api": "esbuild server/vercelEntry.ts --bundle --platform=node --format=esm --packages=external --outfile=api/index.mjs",
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "test": "tsx --test src/__tests__/run-tests.ts src/__tests__/e2e-verification.ts src/__tests__/graph-rag.test.ts src/__tests__/listing-inbound.test.ts src/__tests__/telemetry-sweeper.test.ts src/__tests__/auto-ontology.test.ts",

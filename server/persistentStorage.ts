@@ -10,7 +10,9 @@ import { fileURLToPath } from 'url';
  */
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const DATA_DIR = process.env.DATA_DIR || path.join(PROJECT_ROOT, 'data');
+const DATA_DIR =
+  process.env.DATA_DIR ||
+  (process.env.VERCEL ? '/tmp/silverscout-data' : path.join(PROJECT_ROOT, 'data'));
 
 // Ensure storage directories exist
 if (!fs.existsSync(DATA_DIR)) {
