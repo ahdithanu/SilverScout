@@ -1,4 +1,4 @@
-export type UserRole = 'admin' | 'partner' | 'associate' | 'analyst';
+export type UserRole = 'admin' | 'partner' | 'associate' | 'analyst' | 'viewer';
 
 export type DealStage = 
   | 'INGESTED'
@@ -8,13 +8,15 @@ export type DealStage =
   | 'IC_GENERATED'
   | 'APPROVAL_REQUIRED'
   | 'APPROVED'
+  | 'LOI_DRAFTED'
+  | 'UNDER_EXCLUSIVITY'
   | 'OUTREACH_TRIGGERED'
   | 'CRM_SYNCED'
   | 'FAILED'
   | 'PAUSED';
 
 // Legacy alias compatibility
-export type LeadStatus = 'new' | 'analyzing' | 'qualified' | 'outreach_triggered' | 'in_loi' | 'under_contract' | 'archived' | DealStage;
+export type LeadStatus = 'new' | 'analyzing' | 'qualified' | 'contacted' | 'outreach_triggered' | 'in_loi' | 'under_contract' | 'closed' | 'archived' | DealStage;
 
 export type DealSourceChannel = 
   | 'OFF_MARKET_SCOUT' 
@@ -159,25 +161,26 @@ export interface BusinessProfile {
   licenseNumber?: string; // e.g. State Certified Mechanical / Electrical Contractor #
   bbbRating?: string; // e.g. 'A+'
   businessDescription?: string;
+  photoUrl?: string;
 }
 
 export interface Lead {
   id: string;
-  fundId: string; // Multi-Tenant Scoping Key
+  fundId?: string; // Multi-Tenant Scoping Key
   name: string;
   industry: string;
   location: string;
-  registrationDate: string;
-  agentName: string;
-  isCorporateAgent: boolean;
-  permitVolume2023_2025: number;
-  permitVolume2026: number;
+  registrationDate?: string;
+  agentName?: string;
+  isCorporateAgent?: boolean;
+  permitVolume2023_2025?: number;
+  permitVolume2026?: number;
   permitDrop: number;
-  lastDigitalPostDate: string;
-  reviewVelocity: number;
-  exitPropensityScore: number;
-  aiThesis: string;
-  valuationEstimate: number;
+  lastDigitalPostDate?: string;
+  reviewVelocity?: number;
+  exitPropensityScore?: number;
+  aiThesis?: string;
+  valuationEstimate?: number;
   suggestedSubjectLines?: string[];
   status: LeadStatus;
   
@@ -230,10 +233,87 @@ export interface Lead {
   lastOutreachChannel?: OutreachChannel;
   lastOutreachOutcome?: OutreachOutcome;
   cadenceState?: CadenceState;
+  cadence?: {
+    cadenceId?: string;
+    presetName?: string;
+    enrolledAt?: string;
+    currentStepIndex?: number;
+    status: 'active' | 'paused' | 'completed' | 'replied';
+    repliedAt?: string;
+    nextStepDueAt?: string;
+    steps?: any[];
+  };
 
+  createdAt?: string;
+  updatedAt?: string;
+  createdBy?: string;
+  [key: string]: any;
+}
+
+export interface DealDocument {
+  id?: string;
+  dealId: string;
+  fundId: string;
+  name: string;
+  companyName?: string;
+  industry: string;
+  location: string;
+  revenue?: number;
+  ebitda?: number;
+  aiThesis?: string;
+  financialFacts: {
+    revenue: number;
+    ebitda: number;
+    adjustedEbitda?: number;
+    cogs?: number;
+    addBacksTotal?: number;
+    isAuthoritative: boolean;
+  };
+  currentState: DealStage;
+  previousState: DealStage | null;
+  stateVersion: number;
+  isPaused: boolean;
   createdAt: string;
   updatedAt: string;
   createdBy: string;
+  [key: string]: any;
+}
+
+export interface WorkflowExecutionRecord {
+  recordId?: string;
+  executionId?: string;
+  dealId: string;
+  fundId: string;
+  stage?: DealStage;
+  fromStage?: DealStage;
+  toStage?: DealStage;
+  actorId: string;
+  actorRole: string;
+  timestamp: string;
+  configVersion: number;
+  status: 'SUCCESS' | 'SUCCEEDED' | 'BLOCKED' | 'FAILED';
+  reason?: string;
+  provenance?: {
+    idempotencyKey: string;
+    [key: string]: any;
+  };
+  [key: string]: any;
+}
+
+export interface TransactionalOutboxRecord {
+  outboxId: string;
+  fundId: string;
+  dealId: string;
+  idempotencyKey: string;
+  eventType: 'SEND_OUTREACH_EMAIL' | 'SYNC_CRM_DEAL';
+  payload: Record<string, any>;
+  status: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'DEAD_LETTER';
+  retryCount: number;
+  maxRetries: number;
+  nextAttemptAt: string;
+  lastError?: string;
+  processedAt?: string;
+  createdAt: string;
 }
 
 export interface CadenceStepConfig {

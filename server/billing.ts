@@ -142,14 +142,22 @@ export async function createCustomerPortalSession(params: StripePortalParams): P
 }
 
 /**
- * Validates Stripe webhook HMAC signature
+ * Validates Stripe webhook HMAC signature and enforces 300-second replay window.
+ * Fails closed in production if STRIPE_WEBHOOK_SECRET is not configured.
  */
 export function verifyStripeWebhookSignature(
   rawPayload: string,
   signatureHeader: string,
-  webhookSecret: string = process.env.STRIPE_WEBHOOK_SECRET || 'whsec_test_secret_12345'
+  webhookSecret?: string
 ): boolean {
   if (!rawPayload || !signatureHeader) return false;
+
+  const effectiveSecret =
+    webhookSecret ||
+    process.env.STRIPE_WEBHOOK_SECRET ||
+    (process.env.NODE_ENV === 'production' ? '' : 'whsec_test_secret_12345');
+
+  if (!effectiveSecret) return false;
 
   try {
     // Stripe format: "t=1492774577,v1=5257a869e7ecebeda32affa62cdca3fa51cad7e77a0e56ff536d0ce8e108d8bd"
@@ -165,8 +173,15 @@ export function verifyStripeWebhookSignature(
 
     if (!timestamp || !signature) return false;
 
+    // Replay attack protection: reject signatures older than 5 minutes (300s)
+    const eventTime = parseInt(timestamp, 10);
+    const now = Math.floor(Date.now() / 1000);
+    if (isNaN(eventTime) || Math.abs(now - eventTime) > 300) {
+      return false;
+    }
+
     const payload = `${timestamp}.${rawPayload}`;
-    const hmac = crypto.createHmac('sha256', webhookSecret);
+    const hmac = crypto.createHmac('sha256', effectiveSecret);
     hmac.update(payload);
     const expectedSignature = hmac.digest('hex');
 
@@ -183,10 +198,23 @@ export function verifyStripeWebhookSignature(
   }
 }
 
+const processedStripeEventIds = new Set<string>();
+
 /**
- * Handles Stripe Subscription Webhook Events
+ * Handles Stripe Subscription Webhook Events with idempotency deduplication
  */
-export function handleStripeWebhookEvent(event: StripeWebhookEvent): { success: boolean; actionTaken: string } {
+export function handleStripeWebhookEvent(event: StripeWebhookEvent): { success: boolean; actionTaken: string; duplicate?: boolean } {
+  if (event?.id && processedStripeEventIds.has(event.id)) {
+    return {
+      success: true,
+      duplicate: true,
+      actionTaken: `Ignored duplicate Stripe webhook event ${event.id}`
+    };
+  }
+  if (event?.id) {
+    processedStripeEventIds.add(event.id);
+  }
+
   const eventType = event.type;
   const dataObject = event.data.object;
   const fundId = dataObject.metadata?.fundId || 'redwood-cap';

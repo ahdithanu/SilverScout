@@ -1,3 +1,4 @@
+import { GoogleGenAI } from '@google/genai';
 import { dbManager } from '../db/index';
 import { vectorStore } from '../db/vectorStore';
 import { PersistentStorage } from '../persistentStorage';
@@ -5,6 +6,18 @@ import { INITIAL_SEEDED_LEADS } from '../seedData';
 import { verifyFinancialMultipleSanity } from '../financialGuard';
 import { auditLedger } from '../auditLedger';
 import { Lead } from '../../src/types';
+
+export interface SqlSynthesisResult {
+  sql: string;
+  provider: 'nvidia_nim' | 'gemini' | 'custom_llm';
+  model: string;
+}
+
+export type CustomSqlSynthesizer = (
+  question: string,
+  fundId: string,
+  systemPrompt: string
+) => Promise<SqlSynthesisResult | null>;
 
 export interface OntologyColumnMapping {
   table_name: string;
@@ -79,9 +92,177 @@ export class SilverScoutAutoOntologyEngine {
   private tables: Map<string, OntologyTableSchema> = new Map();
   private feedbackHistory: OntologyFeedbackEntry[] = [];
   private queryUsageCount: number = 0;
+  private customSqlSynthesizer: CustomSqlSynthesizer | null = null;
 
   private constructor() {
     this.initCertifiedOntology();
+  }
+
+  public setSqlSynthesizer(synthesizer: CustomSqlSynthesizer | null): void {
+    this.customSqlSynthesizer = synthesizer;
+  }
+
+  private isConfiguredApiKey(val?: string): boolean {
+    if (!val) return false;
+    const trimmed = val.trim();
+    if (!trimmed) return false;
+    const lower = trimmed.toLowerCase();
+    return (
+      !lower.includes('your_') &&
+      !lower.includes('your-') &&
+      !lower.includes('placeholder') &&
+      !lower.includes('changeme')
+    );
+  }
+
+  private getActiveLlmProvider(): { provider: 'nvidia_nim' | 'gemini' | 'none'; model: string | null } {
+    const nimKey = process.env.DEFAULT_MODELS_API_KEY;
+    if (this.isConfiguredApiKey(nimKey)) {
+      return {
+        provider: 'nvidia_nim',
+        model: process.env.DEFAULT_MODELS_MODEL || 'nvidia/nemotron-3.5-lightning-30b-a3b'
+      };
+    }
+    const geminiKey = process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY;
+    if (this.isConfiguredApiKey(geminiKey)) {
+      return {
+        provider: 'gemini',
+        model: process.env.AUTO_ONTOLOGY_GEMINI_MODEL || 'gemini-2.5-flash'
+      };
+    }
+    return { provider: 'none', model: null };
+  }
+
+  private extractSqlFromLlmText(rawText: string): string {
+    const trimmed = (rawText || '').trim();
+    const fenced = trimmed.match(/```(?:sql)?\s*([\s\S]*?)```/i);
+    const candidate = (fenced ? fenced[1] : trimmed).trim();
+    return candidate.replace(/;+\s*$/, '').trim();
+  }
+
+  public buildSqlSynthesisPrompt(question: string, fundId: string): string {
+    const schemaSummary = Array.from(this.tables.values())
+      .map(
+        t =>
+          `Table ${t.table_name} (${t.description}): ` +
+          t.columns.map(c => `${c.name} ${c.type}`).join(', ')
+      )
+      .join('\n');
+
+    const termsSummary = Array.from(this.terms.values())
+      .map(
+        t =>
+          `- ${t.term_id} (${t.name}): ${t.definition} Rules: ${t.business_rules.join(' ')}`
+      )
+      .join('\n');
+
+    const attrsSummary = Array.from(this.sqlAttributes.values())
+      .map(a => `- ${a.attribute_id} [${a.table_name}]: ${a.sql_expression} -- ${a.description}`)
+      .join('\n');
+
+    return [
+      'You are the NVIDIA Auto-Ontology SQL Compiler for Silver-Scout (Private Equity / Search Fund PostgreSQL).',
+      'Translate the user question into ONE read-only PostgreSQL SELECT or WITH query.',
+      '',
+      'HARD SECURITY & GOVERNANCE RULES:',
+      `1. MANDATORY TENANT ISOLATION: Every query touching leads, deals, audit_ledger, or rag_chunks MUST filter by fund_id = '${fundId}'.`,
+      '2. READ-ONLY ONLY: Never emit DROP, DELETE, UPDATE, INSERT, ALTER, TRUNCATE, CREATE, GRANT, or COPY.',
+      '3. REUSE CERTIFIED EXPRESSIONS: Prefer the certified SQL attributes listed below verbatim.',
+      '4. BOUNDED OUTPUT: Include LIMIT 100 (or LIMIT 25 for listings).',
+      '5. OUTPUT FORMAT: Return ONLY the raw SQL query with no markdown, no explanation, and no trailing semicolon.',
+      '',
+      'SCHEMA:',
+      schemaSummary,
+      '',
+      'CERTIFIED GLOSSARY TERMS:',
+      termsSummary,
+      '',
+      'CERTIFIED SQL ATTRIBUTES:',
+      attrsSummary,
+      '',
+      `USER QUESTION (fund_id = '${fundId}'): ${question}`
+    ].join('\n');
+  }
+
+  private async synthesizeSqlWithLlm(
+    question: string,
+    fundId: string
+  ): Promise<SqlSynthesisResult | null> {
+    const prompt = this.buildSqlSynthesisPrompt(question, fundId);
+
+    if (this.customSqlSynthesizer) {
+      try {
+        const res = await this.customSqlSynthesizer(question, fundId, prompt);
+        if (res && res.sql) {
+          return { ...res, sql: this.extractSqlFromLlmText(res.sql) };
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    }
+
+    // 1. Prefer NVIDIA NIM (OpenAI-compatible chat completions endpoint)
+    const nimKey = process.env.DEFAULT_MODELS_API_KEY;
+    if (this.isConfiguredApiKey(nimKey)) {
+      const endpoint = (
+        process.env.DEFAULT_MODELS_ENDPOINT || 'https://integrate.api.nvidia.com/v1'
+      ).replace(/\/+$/, '');
+      const model = process.env.DEFAULT_MODELS_MODEL || 'nvidia/nemotron-3.5-lightning-30b-a3b';
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 12000);
+      try {
+        const resp = await fetch(`${endpoint}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${nimKey!.trim()}`
+          },
+          body: JSON.stringify({
+            model,
+            temperature: 0,
+            max_tokens: 600,
+            messages: [
+              { role: 'system', content: 'You are a strict read-only PostgreSQL Auto-Ontology SQL compiler.' },
+              { role: 'user', content: prompt }
+            ]
+          }),
+          signal: controller.signal
+        });
+        if (resp.ok) {
+          const data: any = await resp.json();
+          const content = data?.choices?.[0]?.message?.content;
+          if (typeof content === 'string' && content.trim()) {
+            return { sql: this.extractSqlFromLlmText(content), provider: 'nvidia_nim', model };
+          }
+        }
+      } catch {
+        // Fall through to Gemini or deterministic compiler
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
+    // 2. Fallback to Google Gemini SDK if configured
+    const geminiKey = process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY;
+    if (this.isConfiguredApiKey(geminiKey)) {
+      const model = process.env.AUTO_ONTOLOGY_GEMINI_MODEL || 'gemini-2.5-flash';
+      try {
+        const ai = new GoogleGenAI({ apiKey: geminiKey!.trim() });
+        const response = await ai.models.generateContent({
+          model,
+          contents: prompt
+        });
+        const text = response?.text;
+        if (typeof text === 'string' && text.trim()) {
+          return { sql: this.extractSqlFromLlmText(text), provider: 'gemini', model };
+        }
+      } catch {
+        // Fall back to deterministic certified compiler
+      }
+    }
+
+    return null;
   }
 
   public static getInstance(): SilverScoutAutoOntologyEngine {
@@ -540,6 +721,9 @@ export class SilverScoutAutoOntologyEngine {
       sql_attributes_count: this.sqlAttributes.size,
       tables_discovered: Array.from(this.tables.keys()),
       upstream_auto_ontology_url: process.env.AUTO_ONTOLOGY_API_URL || 'http://localhost:3000',
+      llm_synthesis_configured: this.customSqlSynthesizer !== null || this.getActiveLlmProvider().provider !== 'none',
+      llm_synthesis_provider: this.customSqlSynthesizer ? 'custom_llm' : this.getActiveLlmProvider().provider,
+      llm_synthesis_model: this.getActiveLlmProvider().model,
       feedback_entries_count: this.feedbackHistory.filter(f => f.fundId === fundId).length
     };
   }
@@ -1030,7 +1214,24 @@ export class SilverScoutAutoOntologyEngine {
       });
     }
 
-    const validation = this.validateSql(sql, fundId);
+    let validation = this.validateSql(sql, fundId);
+    let synthesisSource = 'deterministic_compiler';
+    let synthesisModel: string | null = null;
+    let fallbackReason: string | null = null;
+
+    // Attempt live LLM SQL synthesis (NVIDIA NIM / Gemini) gated by validateSql hard safety rules
+    const llmResult = await this.synthesizeSqlWithLlm(question, fundId);
+    if (llmResult && llmResult.sql) {
+      const llmValidation = this.validateSql(llmResult.sql, fundId);
+      if (llmValidation.valid) {
+        sql = llmValidation.sql;
+        validation = llmValidation;
+        synthesisSource = `llm_${llmResult.provider}`;
+        synthesisModel = llmResult.model;
+      } else {
+        fallbackReason = `LLM SQL rejected by Auto-Ontology safety gate: ${(llmValidation.errors || []).join('; ')}`;
+      }
+    }
 
     const answer =
       rows.length === 0
@@ -1051,7 +1252,10 @@ export class SilverScoutAutoOntologyEngine {
       provenance: {
         ...validation.provenance,
         coverage_confidence: coverage.confidence,
-        matched_terms: coverage.matched_terms
+        matched_terms: coverage.matched_terms,
+        synthesis_source: synthesisSource,
+        synthesis_model: synthesisModel,
+        ...(fallbackReason ? { fallback_reason: fallbackReason } : {})
       }
     };
   }

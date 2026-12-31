@@ -15,9 +15,19 @@ services:
       - PORT=3001
       - DATA_DIR=/app/data
       - DATABASE_URL=postgresql://postgres:postgres@postgres:5432/silverscout
+      - PGSSLMODE=disable
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
-      - CISO_JWT_SECRET=${CISO_JWT_SECRET:-silver-scout-production-zero-trust-secret-key-32ch}
-      - SCIM_BEARER_TOKEN=${SCIM_BEARER_TOKEN:-scim-enterprise-zero-trust-secret-key-32ch}
+      - CISO_JWT_SECRET=${CISO_JWT_SECRET:-change-this-docker-jwt-secret-to-32-random-chars}
+      - SCIM_BEARER_TOKEN=${SCIM_BEARER_TOKEN:-change-this-docker-scim-secret-to-32-random-chars}
+      - PILOT_ACCESS_KEY=${PILOT_ACCESS_KEY:-}
+      - ADMIN_EMAILS=${ADMIN_EMAILS:-}
+      - FIREBASE_WEB_API_KEY=${FIREBASE_WEB_API_KEY:-}
+      - SHOVELS_API_KEY=${SHOVELS_API_KEY:-}
+      - APOLLO_API_KEY=${APOLLO_API_KEY:-}
+      - HUNTER_API_KEY=${HUNTER_API_KEY:-}
+      - LOB_API_KEY=${LOB_API_KEY:-}
+      - SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL:-}
+      - ENABLE_DAILY_DIGEST_CRON=${ENABLE_DAILY_DIGEST_CRON:-false}
       - AUTO_ONTOLOGY_API_URL=${AUTO_ONTOLOGY_API_URL:-http://auto-ontology:3000}
       - SILVER_SCOUT_FUND_ID=${SILVER_SCOUT_FUND_ID:-redwood-cap}
     depends_on:

@@ -61,7 +61,7 @@ export const ICMemoModal: React.FC<ICMemoModalProps> = ({ lead, icMemoData, isGe
               <div>
                 <h4 className="text-xs font-bold uppercase tracking-wider text-zinc-500 mb-3">Key Investment Thesis Pillars</h4>
                 <div className="grid gap-2 sm:grid-cols-2">
-                  {icMemoData.investmentThesis.map((pillar, idx) => (
+                  {((icMemoData as any).investmentThesis || icMemoData.investmentHighlights || []).map((pillar: string, idx: number) => (
                     <div key={idx} className="rounded-lg border border-zinc-200 bg-zinc-50/50 p-3 text-xs text-zinc-800 flex items-start gap-2">
                       <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-[10px] font-bold text-emerald-700">{idx + 1}</span>
                       <span>{pillar}</span>
@@ -73,7 +73,7 @@ export const ICMemoModal: React.FC<ICMemoModalProps> = ({ lead, icMemoData, isGe
               <div>
                 <h4 className="text-xs font-bold uppercase tracking-wider text-zinc-500 mb-3">Key Risks & Proposed Mitigants</h4>
                 <div className="space-y-2">
-                  {icMemoData.keyRisksAndMitigants.map((rm, idx) => (
+                  {((icMemoData as any).keyRisksAndMitigants || icMemoData.keyRisks || []).map((rm: any, idx: number) => (
                     <div key={idx} className="rounded-lg border border-zinc-200 p-3 text-xs grid grid-cols-1 md:grid-cols-2 gap-2 bg-white">
                       <div>
                         <span className="font-semibold text-red-600">Risk: </span>
@@ -81,7 +81,7 @@ export const ICMemoModal: React.FC<ICMemoModalProps> = ({ lead, icMemoData, isGe
                       </div>
                       <div>
                         <span className="font-semibold text-emerald-700">Mitigant: </span>
-                        <span className="text-zinc-700">{rm.mitigant}</span>
+                        <span className="text-zinc-700">{rm.mitigant || rm.mitigation}</span>
                       </div>
                     </div>
                   ))}
@@ -93,7 +93,7 @@ export const ICMemoModal: React.FC<ICMemoModalProps> = ({ lead, icMemoData, isGe
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-1">
                   <div>
                     <p className="text-[9px] uppercase text-zinc-400">Purchase Price</p>
-                    <p className="text-xs font-bold text-white">{icMemoData.dealStructure.purchasePrice}</p>
+                    <p className="text-xs font-bold text-white">{(icMemoData.dealStructure as any).purchasePrice || icMemoData.dealStructure.recommendedPrice}</p>
                   </div>
                   <div>
                     <p className="text-[9px] uppercase text-zinc-400">Upfront Cash</p>

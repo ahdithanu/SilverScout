@@ -13,48 +13,95 @@ service cloud.firestore {
       return isAuthenticated() && request.auth.uid == userId;
     }
 
+    function userDocExists() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
     function getUserData() {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
     function getUserFundId() {
-      return 'fundId' in request.auth.token 
-        ? request.auth.token.fundId 
-        : getUserData().fundId;
+      return ('fundId' in request.auth.token && request.auth.token.fundId is string)
+        ? request.auth.token.fundId
+        : (userDocExists() && 'fundId' in getUserData() && getUserData().fundId is string
+            ? getUserData().fundId
+            : null);
     }
 
     function getUserRole() {
-      return 'role' in request.auth.token 
-        ? request.auth.token.role 
-        : getUserData().role;
+      return ('role' in request.auth.token && request.auth.token.role is string)
+        ? request.auth.token.role
+        : (userDocExists() && 'role' in getUserData() && getUserData().role is string
+            ? getUserData().role
+            : null);
     }
 
     function isFundMember(fundId) {
-      return isAuthenticated() && getUserFundId() == fundId;
+      return isAuthenticated() &&
+        fundId is string &&
+        fundId.size() > 0 &&
+        getUserFundId() != null &&
+        getUserFundId() == fundId;
     }
 
     function isFundAdmin(fundId) {
       return isFundMember(fundId) && (
-        getUserRole() == 'admin' || 
+        getUserRole() == 'admin' ||
         getUserRole() == 'partner'
       );
+    }
+
+    function isValidUserProfileFields(data) {
+      return (!('email' in data) || (data.email is string && data.email.size() <= 320)) &&
+        (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 200)) &&
+        (!('systemPrompt' in data) || (data.systemPrompt is string && data.systemPrompt.size() <= 10000));
+    }
+
+    function hasValidInitialFundId(data) {
+      return ('fundId' in request.auth.token && request.auth.token.fundId is string)
+        ? (!('fundId' in data) || data.fundId == null || data.fundId == request.auth.token.fundId)
+        : (!('fundId' in data) || data.fundId == null);
+    }
+
+    function isValidUserProfileCreate(userId, data) {
+      return isValidUserProfileFields(data) &&
+        (!('uid' in data) || data.uid == userId) &&
+        'role' in data &&
+        data.role is string &&
+        data.role in ['associate', 'viewer'] &&
+        hasValidInitialFundId(data);
     }
 
     // ===============================================================
     // Collection Scopes
     // ===============================================================
 
-    // Users Collection (Strict Tenant Isolation)
+    // Users Collection (Strict Tenant Isolation & Privilege Protection)
     match /users/{userId} {
       allow read: if isAuthenticated() && (
-        isOwner(userId) || 
-        isFundMember(resource.data.fundId)
+        isOwner(userId) ||
+        (resource != null && 'fundId' in resource.data && isFundMember(resource.data.fundId))
       );
-      allow create: if isAuthenticated() && isOwner(userId);
-      allow update: if isAuthenticated() && (
-        isOwner(userId) || 
-        isFundAdmin(resource.data.fundId)
-      );
+      allow create: if isAuthenticated() &&
+        isOwner(userId) &&
+        isValidUserProfileCreate(userId, request.resource.data);
+      allow update: if isAuthenticated() &&
+        isValidUserProfileFields(request.resource.data) && (
+          (
+            isOwner(userId) &&
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'fundId', 'uid'])
+          ) || (
+            'fundId' in resource.data &&
+            isFundAdmin(resource.data.fundId) &&
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['fundId', 'uid']) &&
+            request.resource.data.fundId == resource.data.fundId &&
+            request.resource.data.role is string &&
+            request.resource.data.role in ['admin', 'partner', 'associate', 'analyst', 'viewer'] &&
+            (request.resource.data.role != 'admin' || getUserRole() == 'admin')
+          )
+        );
       allow delete: if false; // Deny hard deletes; use soft archiving
     }
 
@@ -62,17 +109,20 @@ service cloud.firestore {
     match /leads/{leadId} {
       // Must belong to user's authorized fund
       allow read: if isAuthenticated() && (
-        resource == null || 
-        isFundMember(resource.data.fundId)
+        resource == null ||
+        ('fundId' in resource.data && isFundMember(resource.data.fundId))
       );
-      allow create: if isAuthenticated() && 
-        request.resource.data.fundId != null && 
+      allow create: if isAuthenticated() &&
+        'fundId' in request.resource.data &&
+        request.resource.data.fundId is string &&
         isFundMember(request.resource.data.fundId);
-      allow update: if isAuthenticated() && 
-        isFundMember(resource.data.fundId) && 
+      allow update: if isAuthenticated() &&
+        'fundId' in resource.data &&
+        isFundMember(resource.data.fundId) &&
         request.resource.data.fundId == resource.data.fundId; // Prevent tenant reparenting
-      allow delete: if isAuthenticated() && 
-        isFundMember(resource.data.fundId) && 
+      allow delete: if isAuthenticated() &&
+        'fundId' in resource.data &&
+        isFundMember(resource.data.fundId) &&
         isFundAdmin(resource.data.fundId);
     }
 

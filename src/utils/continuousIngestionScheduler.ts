@@ -279,7 +279,9 @@ export class ContinuousIngestionScheduler {
             matchConfidence: deAnon.confidenceScore
           },
           tags: ['Multi-Daily Feed', listing.sourcePlatform || 'CRE', `DOM ${listing.daysOnMarket}d`],
-          createdAt: timestamp
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          createdBy: 'ingestion-daemon'
         };
 
         newListingsCreated.push(newLead);

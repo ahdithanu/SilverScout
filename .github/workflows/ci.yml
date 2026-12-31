@@ -21,11 +21,11 @@ jobs:
       - name: Install Dependencies
         run: npm install --include=optional
 
-      - name: Run Automated Test Suite (156+ Tests across 6 suites)
+      - name: Run Automated Test Suite (223+ Tests across 6 suites)
         run: npm test
 
-      - name: Check TypeScript Compilation
-        run: npx tsc --noEmit || true
+      - name: Check TypeScript Compilation (Strict Gate)
+        run: npx tsc --noEmit
 
       - name: Build Application Bundle
         run: npm run build

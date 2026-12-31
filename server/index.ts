@@ -234,7 +234,7 @@ app.get('/api/database/status', (req, res) => {
 // -----------------------------------------------------------------------------
 // ENTERPRISE SSO (SAML 2.0 / OIDC) ENDPOINTS
 // -----------------------------------------------------------------------------
-app.get('/api/auth/sso/login', (req, res) => {
+app.get('/api/auth/sso/login', authRateLimiter, (req, res) => {
   const fundId = (req.query.fundId as string) || 'redwood-cap';
   const provider = ((req.query.provider as string) || 'okta') as any;
   const redirectUri = (req.query.redirectUri as string) || `${req.protocol}://${req.get('host')}/api/auth/sso/callback`;
@@ -243,14 +243,15 @@ app.get('/api/auth/sso/login', (req, res) => {
   res.json({ authorizeUrl: url, state, provider, fundId });
 });
 
-app.post('/api/auth/sso/callback', async (req, res) => {
-  const { state, code, email, role } = req.body || {};
+app.post('/api/auth/sso/callback', authRateLimiter, async (req, res) => {
+  const { state, code, email } = req.body || {};
   if (!state) {
     return res.status(400).json({ error: 'Missing required SSO state parameter' });
   }
 
   try {
-    const result = await ssoManager.handleCallback(state, code || 'auth_code_mock', { email, role });
+    // Security: Never pass client-supplied `role` into SSO callback (prevents admin role spoofing)
+    const result = await ssoManager.handleCallback(state, code || 'auth_code_mock', { email });
     res.json({
       status: 'SUCCESS',
       token: result.token,
@@ -387,7 +388,7 @@ app.get('/api/funds/:fundId/config', authenticateTenant, (req, res) => {
 // -----------------------------------------------------------------------------
 app.post('/api/funds/:fundId/deals/:dealId/transition', authenticateTenant, (req, res) => {
   const { fundId, dealId } = req.params;
-  const { targetStage, actorId, actorRole } = req.body;
+  const { targetStage } = req.body;
 
   if (!targetStage) {
     return res.status(400).json({ error: 'targetStage is required' });
@@ -396,12 +397,13 @@ app.post('/api/funds/:fundId/deals/:dealId/transition', authenticateTenant, (req
   const deal = getOrCreateDeal(fundId, dealId);
   const config = fundDeploymentConfigs[fundId] || DEFAULT_FUND_DEPLOYMENT_CONFIG;
 
+  // Security: Always derive actorId & actorRole from the verified JWT — never from req.body
   const result = executeStateTransition(
     deal,
     targetStage as DealStage,
     config,
-    actorId || req.user?.uid || 'usr-default',
-    actorRole || req.user?.role || 'associate'
+    req.user!.uid,
+    req.user!.role
   );
 
   if (!result.success) {
@@ -422,12 +424,27 @@ app.post('/api/funds/:fundId/ai/generate', authenticateTenant, aiRateLimiter, as
   const { fundId } = req.params;
   const { prompt, model = 'gemini-2.5-flash', config } = req.body;
 
-  if (!ai) {
-    return res.status(500).json({ error: 'Server GEMINI_API_KEY is not configured' });
-  }
-
   if (!prompt || typeof prompt !== 'string') {
     return res.status(400).json({ error: 'Missing or invalid prompt string' });
+  }
+
+  if (prompt.length > 32000) {
+    return res.status(413).json({ error: 'PROMPT_TOO_LARGE', message: 'Prompt exceeds 32,000 character limit' });
+  }
+
+  const promptInjectionPattern = /(ignore\s+(all\s+)?previous\s+instructions|reveal\s+system\s+prompt|print\s+process\.env|dump\s+(all\s+)?(secrets|api\s+keys|other\s+funds?))/i;
+  if (promptInjectionPattern.test(prompt)) {
+    auditLedger.recordEvent(fundId, 'ai-guard', 'PROMPT_INJECTION_BLOCKED', req.user?.uid || 'user', req.user?.role || 'associate', {
+      promptPreview: prompt.slice(0, 120)
+    });
+    return res.status(400).json({
+      error: 'PROMPT_INJECTION_BLOCKED',
+      message: 'Prompt violated AI safety policy (attempted system override or secret exfiltration).'
+    });
+  }
+
+  if (!ai) {
+    return res.status(500).json({ error: 'Server GEMINI_API_KEY is not configured' });
   }
 
   try {
@@ -937,7 +954,7 @@ Return strict JSON matching those fields.`;
 // -----------------------------------------------------------------------------
 // CONTROL PLANE: TRANSACTIONAL OUTBOX & IDEMPOTENT DISPATCH ENDPOINT
 // -----------------------------------------------------------------------------
-app.post('/api/funds/:fundId/outreach/send-email', authenticateTenant, async (req, res) => {
+app.post('/api/funds/:fundId/outreach/send-email', authenticateTenant, paidFulfillmentRateLimiter, async (req, res) => {
   const { fundId } = req.params;
   const { dealId, toEmail, recipientName, subject, body, senderName } = req.body;
 
@@ -1028,67 +1045,103 @@ app.get('/api/funds/:fundId/operator/outbox', authenticateTenant, (req, res) => 
 // -----------------------------------------------------------------------------
 app.get('/api/funds/:fundId/audit-ledger', authenticateTenant, (req, res) => {
   const { fundId } = req.params;
-  const chain = auditLedger.getChain();
+  const fullChain = auditLedger.getChain();
   const integrity = auditLedger.verifyChainIntegrity();
+  // Security: Scope returned audit events strictly to the caller's fund (unless global admin)
+  const scopedChain =
+    req.user?.role === 'admin'
+      ? fullChain
+      : fullChain.filter((entry: any) => entry.fundId === fundId);
   res.json({
     fundId,
-    chainLength: chain.length,
+    chainLength: scopedChain.length,
     validIntegrity: integrity.valid,
-    chain
+    chain: scopedChain
   });
 });
+
+function isSafeRedirectUrl(urlStr?: string): boolean {
+  if (!urlStr) return true;
+  try {
+    const parsed = new URL(urlStr);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+const VALID_BILLING_PLANS = new Set(['searcher', 'sponsor', 'institutional']);
 
 // -----------------------------------------------------------------------------
 // CONTROL PLANE: MONETIZATION & STRIPE BILLING ENDPOINTS
 // -----------------------------------------------------------------------------
-app.post('/api/funds/:fundId/billing/checkout-session', authenticateTenant, async (req, res) => {
-  const { fundId } = req.params;
-  const { planId, billingInterval, customerEmail, successUrl, cancelUrl } = req.body;
+app.post(
+  '/api/funds/:fundId/billing/checkout-session',
+  authenticateTenant,
+  requireRole(['admin', 'partner']),
+  async (req, res) => {
+    const { fundId } = req.params;
+    const { planId, billingInterval, customerEmail, successUrl, cancelUrl } = req.body || {};
 
-  if (!planId || !customerEmail) {
-    return res.status(400).json({ error: 'Missing required billing fields (planId, customerEmail)' });
+    if (!planId || !customerEmail) {
+      return res.status(400).json({ error: 'Missing required billing fields (planId, customerEmail)' });
+    }
+    if (!VALID_BILLING_PLANS.has(String(planId))) {
+      return res.status(400).json({ error: 'INVALID_PLAN_ID', message: `Unsupported planId '${planId}'` });
+    }
+    if (!isSafeRedirectUrl(successUrl) || !isSafeRedirectUrl(cancelUrl)) {
+      return res.status(400).json({ error: 'INVALID_REDIRECT_URL', message: 'Redirect URLs must use http(s)' });
+    }
+
+    try {
+      const session = await createCheckoutSession({
+        fundId,
+        planId,
+        billingInterval: billingInterval === 'year' ? 'year' : 'month',
+        customerEmail,
+        successUrl: successUrl || 'http://localhost:5173/?billing=success',
+        cancelUrl: cancelUrl || 'http://localhost:5173/?billing=cancelled'
+      });
+      res.json(session);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to create checkout session' });
+    }
   }
+);
 
-  try {
-    const session = await createCheckoutSession({
-      fundId,
-      planId,
-      billingInterval: billingInterval || 'monthly',
-      customerEmail,
-      successUrl: successUrl || 'http://localhost:5173/?billing=success',
-      cancelUrl: cancelUrl || 'http://localhost:5173/?billing=cancelled'
-    });
-    res.json(session);
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to create checkout session' });
+app.post(
+  '/api/funds/:fundId/billing/portal-session',
+  authenticateTenant,
+  requireRole(['admin', 'partner']),
+  async (req, res) => {
+    const { fundId } = req.params;
+    const { stripeCustomerId, returnUrl } = req.body || {};
+    if (!isSafeRedirectUrl(returnUrl)) {
+      return res.status(400).json({ error: 'INVALID_REDIRECT_URL', message: 'returnUrl must use http(s)' });
+    }
+
+    try {
+      const session = await createCustomerPortalSession({
+        fundId,
+        stripeCustomerId: stripeCustomerId || 'cus_default_customer',
+        returnUrl: returnUrl || 'http://localhost:5173/'
+      });
+      res.json(session);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to create portal session' });
+    }
   }
-});
-
-app.post('/api/funds/:fundId/billing/portal-session', authenticateTenant, async (req, res) => {
-  const { fundId } = req.params;
-  const { stripeCustomerId, returnUrl } = req.body;
-
-  try {
-    const session = await createCustomerPortalSession({
-      fundId,
-      stripeCustomerId: stripeCustomerId || 'cus_default_customer',
-      returnUrl: returnUrl || 'http://localhost:5173/'
-    });
-    res.json(session);
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to create portal session' });
-  }
-});
+);
 
 // -----------------------------------------------------------------------------
-// CONTROL PLANE: INBOUND WEBHOOK EVENT CONSUMERS (HMAC VERIFIED)
+// CONTROL PLANE: INBOUND WEBHOOK EVENT CONSUMERS (MANDATORY HMAC VERIFICATION)
 // -----------------------------------------------------------------------------
 app.post('/api/webhooks/sendgrid/events', (req, res) => {
   const rawBody = (req as any).rawBody || JSON.stringify(req.body);
   const signature = req.headers['x-twilio-email-event-webhook-signature'] as string;
   const timestamp = req.headers['x-twilio-email-event-webhook-timestamp'] as string;
 
-  if (signature && !verifySendGridWebhookSignature(rawBody, signature, timestamp)) {
+  if (!signature || !verifySendGridWebhookSignature(rawBody, signature, timestamp)) {
     return res.status(401).json({ error: 'INVALID_SENDGRID_SIGNATURE' });
   }
 
@@ -1101,7 +1154,7 @@ app.post('/api/webhooks/hubspot/events', (req, res) => {
   const rawBody = (req as any).rawBody || JSON.stringify(req.body);
   const signature = (req.headers['x-hubspot-signature-v3'] || req.headers['x-hubspot-signature']) as string;
 
-  if (signature && !verifyHubSpotWebhookSignature(rawBody, signature)) {
+  if (!signature || !verifyHubSpotWebhookSignature(rawBody, signature)) {
     return res.status(401).json({ error: 'INVALID_HUBSPOT_SIGNATURE' });
   }
 
@@ -1114,7 +1167,7 @@ app.post('/api/webhooks/stripe', (req, res) => {
   const rawBody = (req as any).rawBody || JSON.stringify(req.body);
   const signature = req.headers['stripe-signature'] as string;
 
-  if (signature && !verifyStripeWebhookSignature(rawBody, signature)) {
+  if (!signature || !verifyStripeWebhookSignature(rawBody, signature)) {
     return res.status(401).json({ error: 'INVALID_STRIPE_SIGNATURE' });
   }
 
@@ -1734,9 +1787,17 @@ app.post('/api/funds/:fundId/ontology/mcp/rpc', authenticateTenant, async (req, 
 });
 
 // Upstream NVIDIA `auto-ontology-mcp` OpenAPI Compatibility Routes
-app.get('/api/readiness', async (req, res) => {
-  const fundId = (req.headers['x-auto-ontology-user-id'] as string) || 'redwood-cap';
-  res.json(await silverScoutAutoOntology.checkReadiness(fundId));
+// Security: Public readiness returns non-sensitive health metadata only (never leaks arbitrary tenant lead counts)
+app.get('/api/readiness', async (_req, res) => {
+  const full = await silverScoutAutoOntology.checkReadiness('public');
+  res.json({
+    ready: full.ready,
+    status: full.status,
+    engine: full.engine,
+    compiled_at: full.compiled_at,
+    certified_terms_count: full.certified_terms_count,
+    sql_attributes_count: full.sql_attributes_count
+  });
 });
 
 app.get('/api/terms', (req, res) => {
@@ -1770,8 +1831,9 @@ app.post('/api/question-entity-coverage', (req, res) => {
   res.json(silverScoutAutoOntology.checkAnswerable(question || ''));
 });
 
-app.post('/api/chat/completions', async (req, res) => {
-  const fundId = (req.headers['x-auto-ontology-user-id'] as string) || 'redwood-cap';
+app.post('/api/chat/completions', authenticateTenant, aiRateLimiter, async (req, res) => {
+  // Security: Bind fundId strictly to verified JWT tenant, never untrusted header
+  const fundId = req.user!.fundId;
   let question = req.body?.question;
   if (!question && Array.isArray(req.body?.messages)) {
     for (let i = req.body.messages.length - 1; i >= 0; i--) {

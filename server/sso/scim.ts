@@ -21,7 +21,18 @@ export interface SCIMUser {
   };
 }
 
-const DEFAULT_SCIM_TOKEN = process.env.SCIM_BEARER_TOKEN || 'scim-enterprise-zero-trust-secret-key-32ch';
+const DEV_FALLBACK_SCIM_TOKEN = 'scim-enterprise-zero-trust-secret-key-32ch';
+
+function getScimBearerToken(): string | null {
+  const configured = process.env.SCIM_BEARER_TOKEN;
+  if (process.env.NODE_ENV === 'production') {
+    if (!configured || configured === DEV_FALLBACK_SCIM_TOKEN || configured.length < 24) {
+      return null; // Fail closed in production if SCIM token is missing or weak
+    }
+    return configured;
+  }
+  return configured || DEV_FALLBACK_SCIM_TOKEN;
+}
 
 export class SCIMProvisioningManager {
   private static instance: SCIMProvisioningManager;
@@ -74,12 +85,17 @@ export class SCIMProvisioningManager {
   }
 
   /**
-   * Verifies SCIM 2.0 Authorization Header
+   * Verifies SCIM 2.0 Authorization Header using constant-time comparison
    */
   public verifyAuthorization(authHeader?: string): boolean {
     if (!authHeader || !authHeader.startsWith('Bearer ')) return false;
+    const expected = getScimBearerToken();
+    if (!expected) return false;
     const token = authHeader.substring(7).trim();
-    return token === DEFAULT_SCIM_TOKEN;
+    const bufA = Buffer.from(token, 'utf-8');
+    const bufB = Buffer.from(expected, 'utf-8');
+    if (bufA.length !== bufB.length || bufA.length === 0) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
   }
 
   /**

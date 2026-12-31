@@ -82,7 +82,9 @@ export class EnterpriseSSOManager {
   }
 
   /**
-   * Verifies incoming SSO callback and exchanges code/claims for a signed session JWT
+   * Verifies incoming SSO callback and exchanges code/claims for a signed session JWT.
+   * Security invariant: Never trusts client-supplied `role: 'admin'` or `'partner'` escalation;
+   * enforces 10-minute CSRF state TTL and blocks mock callbacks in production unless explicitly enabled.
    */
   public async handleCallback(
     state: string,
@@ -95,8 +97,26 @@ export class EnterpriseSSOManager {
     }
     this.pendingStates.delete(state);
 
+    // Enforce 10-minute CSRF state TTL
+    if (Date.now() - pending.createdAt > 10 * 60 * 1000) {
+      throw new Error('SSO state parameter has expired (10m TTL exceeded)');
+    }
+
+    if (process.env.NODE_ENV === 'production' && process.env.SSO_ALLOW_MOCK_CALLBACK !== 'true') {
+      throw new Error('SSO_PROVIDER_EXCHANGE_REQUIRED: Mock SSO callback is disabled in production');
+    }
+
+    const configKey = `${pending.fundId}:${pending.provider}`;
+    const ssoConfig = this.ssoConfigs.get(configKey);
     const email = mockClaims?.email || `analyst@${pending.fundId}.com`;
-    const role: UserRole = mockClaims?.role || 'associate';
+
+    // Prevent role spoofing: never allow client-supplied 'admin' escalation through SSO callback
+    const requestedRole = mockClaims?.role;
+    const role: UserRole =
+      requestedRole === 'admin'
+        ? (ssoConfig?.defaultRole || 'associate')
+        : (requestedRole || ssoConfig?.defaultRole || 'associate');
+
     const sub = `sso_${pending.provider}_${crypto.createHash('sha256').update(email).digest('hex').substring(0, 16)}`;
 
     const identity: SSOUserIdentity = {

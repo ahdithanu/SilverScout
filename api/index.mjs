@@ -1230,6 +1230,8 @@ async function processInboundSellerReply(event) {
   const replyLog = {
     id: `reply-${Date.now().toString(36)}`,
     timestamp: now,
+    userId: "inbound-webhook",
+    userName: "Inbound Seller Webhook",
     action: `Inbound Seller Reply Received \u2014 Cadence Auto-Paused`,
     channel: "email",
     outcome: "replied_interested",
@@ -1649,8 +1651,10 @@ async function createCustomerPortalSession(params) {
   const portalUrl = `${params.returnUrl}?billing_portal=active`;
   return { portalUrl };
 }
-function verifyStripeWebhookSignature(rawPayload, signatureHeader, webhookSecret = process.env.STRIPE_WEBHOOK_SECRET || "whsec_test_secret_12345") {
+function verifyStripeWebhookSignature(rawPayload, signatureHeader, webhookSecret) {
   if (!rawPayload || !signatureHeader) return false;
+  const effectiveSecret = webhookSecret || process.env.STRIPE_WEBHOOK_SECRET || (process.env.NODE_ENV === "production" ? "" : "whsec_test_secret_12345");
+  if (!effectiveSecret) return false;
   try {
     const parts = signatureHeader.split(",");
     let timestamp = "";
@@ -1661,8 +1665,13 @@ function verifyStripeWebhookSignature(rawPayload, signatureHeader, webhookSecret
       if (k === "v1") signature = v;
     }
     if (!timestamp || !signature) return false;
+    const eventTime = parseInt(timestamp, 10);
+    const now = Math.floor(Date.now() / 1e3);
+    if (isNaN(eventTime) || Math.abs(now - eventTime) > 300) {
+      return false;
+    }
     const payload = `${timestamp}.${rawPayload}`;
-    const hmac = crypto5.createHmac("sha256", webhookSecret);
+    const hmac = crypto5.createHmac("sha256", effectiveSecret);
     hmac.update(payload);
     const expectedSignature = hmac.digest("hex");
     const expectedBuffer = Buffer.from(expectedSignature);
@@ -1675,7 +1684,18 @@ function verifyStripeWebhookSignature(rawPayload, signatureHeader, webhookSecret
     return false;
   }
 }
+var processedStripeEventIds = /* @__PURE__ */ new Set();
 function handleStripeWebhookEvent(event) {
+  if (event?.id && processedStripeEventIds.has(event.id)) {
+    return {
+      success: true,
+      duplicate: true,
+      actionTaken: `Ignored duplicate Stripe webhook event ${event.id}`
+    };
+  }
+  if (event?.id) {
+    processedStripeEventIds.add(event.id);
+  }
   const eventType = event.type;
   const dataObject = event.data.object;
   const fundId = dataObject.metadata?.fundId || "redwood-cap";
@@ -2226,7 +2246,9 @@ var ContinuousIngestionScheduler = class _ContinuousIngestionScheduler {
             matchConfidence: deAnon.confidenceScore
           },
           tags: ["Multi-Daily Feed", listing.sourcePlatform || "CRE", `DOM ${listing.daysOnMarket}d`],
-          createdAt: timestamp
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          createdBy: "ingestion-daemon"
         };
         newListingsCreated.push(newLead);
         existingFingerprints.set(fp, newLead);
@@ -2609,7 +2631,9 @@ var EnterpriseSSOManager = class _EnterpriseSSOManager {
     return { url, state };
   }
   /**
-   * Verifies incoming SSO callback and exchanges code/claims for a signed session JWT
+   * Verifies incoming SSO callback and exchanges code/claims for a signed session JWT.
+   * Security invariant: Never trusts client-supplied `role: 'admin'` or `'partner'` escalation;
+   * enforces 10-minute CSRF state TTL and blocks mock callbacks in production unless explicitly enabled.
    */
   async handleCallback(state, codeOrToken, mockClaims) {
     const pending = this.pendingStates.get(state);
@@ -2617,8 +2641,17 @@ var EnterpriseSSOManager = class _EnterpriseSSOManager {
       throw new Error("Invalid or expired SSO state parameter (CSRF protection failed)");
     }
     this.pendingStates.delete(state);
+    if (Date.now() - pending.createdAt > 10 * 60 * 1e3) {
+      throw new Error("SSO state parameter has expired (10m TTL exceeded)");
+    }
+    if (process.env.NODE_ENV === "production" && process.env.SSO_ALLOW_MOCK_CALLBACK !== "true") {
+      throw new Error("SSO_PROVIDER_EXCHANGE_REQUIRED: Mock SSO callback is disabled in production");
+    }
+    const configKey = `${pending.fundId}:${pending.provider}`;
+    const ssoConfig = this.ssoConfigs.get(configKey);
     const email = mockClaims?.email || `analyst@${pending.fundId}.com`;
-    const role = mockClaims?.role || "associate";
+    const requestedRole = mockClaims?.role;
+    const role = requestedRole === "admin" ? ssoConfig?.defaultRole || "associate" : requestedRole || ssoConfig?.defaultRole || "associate";
     const sub = `sso_${pending.provider}_${crypto6.createHash("sha256").update(email).digest("hex").substring(0, 16)}`;
     const identity = {
       sub,
@@ -2653,7 +2686,17 @@ var ssoManager = EnterpriseSSOManager.getInstance();
 
 // server/sso/scim.ts
 import crypto7 from "node:crypto";
-var DEFAULT_SCIM_TOKEN = process.env.SCIM_BEARER_TOKEN || "scim-enterprise-zero-trust-secret-key-32ch";
+var DEV_FALLBACK_SCIM_TOKEN = "scim-enterprise-zero-trust-secret-key-32ch";
+function getScimBearerToken() {
+  const configured = process.env.SCIM_BEARER_TOKEN;
+  if (process.env.NODE_ENV === "production") {
+    if (!configured || configured === DEV_FALLBACK_SCIM_TOKEN || configured.length < 24) {
+      return null;
+    }
+    return configured;
+  }
+  return configured || DEV_FALLBACK_SCIM_TOKEN;
+}
 var SCIMProvisioningManager = class _SCIMProvisioningManager {
   constructor() {
     this.users = /* @__PURE__ */ new Map();
@@ -2697,12 +2740,17 @@ var SCIMProvisioningManager = class _SCIMProvisioningManager {
     this.users.set(this.userKey(fundId, user.id), user);
   }
   /**
-   * Verifies SCIM 2.0 Authorization Header
+   * Verifies SCIM 2.0 Authorization Header using constant-time comparison
    */
   verifyAuthorization(authHeader) {
     if (!authHeader || !authHeader.startsWith("Bearer ")) return false;
+    const expected = getScimBearerToken();
+    if (!expected) return false;
     const token = authHeader.substring(7).trim();
-    return token === DEFAULT_SCIM_TOKEN;
+    const bufA = Buffer.from(token, "utf-8");
+    const bufB = Buffer.from(expected, "utf-8");
+    if (bufA.length !== bufB.length || bufA.length === 0) return false;
+    return crypto7.timingSafeEqual(bufA, bufB);
   }
   /**
    * SCIM 2.0: List Users (RFC 7644 section 3.4.2)
@@ -5452,20 +5500,20 @@ app.get("/api/database/status", (req, res) => {
     timestamp: (/* @__PURE__ */ new Date()).toISOString()
   });
 });
-app.get("/api/auth/sso/login", (req, res) => {
+app.get("/api/auth/sso/login", authRateLimiter, (req, res) => {
   const fundId = req.query.fundId || "redwood-cap";
   const provider = req.query.provider || "okta";
   const redirectUri = req.query.redirectUri || `${req.protocol}://${req.get("host")}/api/auth/sso/callback`;
   const { url, state } = ssoManager.generateAuthorizeUrl(fundId, provider, redirectUri);
   res.json({ authorizeUrl: url, state, provider, fundId });
 });
-app.post("/api/auth/sso/callback", async (req, res) => {
-  const { state, code, email, role } = req.body || {};
+app.post("/api/auth/sso/callback", authRateLimiter, async (req, res) => {
+  const { state, code, email } = req.body || {};
   if (!state) {
     return res.status(400).json({ error: "Missing required SSO state parameter" });
   }
   try {
-    const result = await ssoManager.handleCallback(state, code || "auth_code_mock", { email, role });
+    const result = await ssoManager.handleCallback(state, code || "auth_code_mock", { email });
     res.json({
       status: "SUCCESS",
       token: result.token,
@@ -5586,7 +5634,7 @@ app.get("/api/funds/:fundId/config", authenticateTenant, (req, res) => {
 });
 app.post("/api/funds/:fundId/deals/:dealId/transition", authenticateTenant, (req, res) => {
   const { fundId, dealId } = req.params;
-  const { targetStage, actorId, actorRole } = req.body;
+  const { targetStage } = req.body;
   if (!targetStage) {
     return res.status(400).json({ error: "targetStage is required" });
   }
@@ -5596,8 +5644,8 @@ app.post("/api/funds/:fundId/deals/:dealId/transition", authenticateTenant, (req
     deal,
     targetStage,
     config,
-    actorId || req.user?.uid || "usr-default",
-    actorRole || req.user?.role || "associate"
+    req.user.uid,
+    req.user.role
   );
   if (!result.success) {
     return res.status(400).json({ error: result.error });
@@ -5611,11 +5659,24 @@ app.post("/api/funds/:fundId/deals/:dealId/transition", authenticateTenant, (req
 app.post("/api/funds/:fundId/ai/generate", authenticateTenant, aiRateLimiter, async (req, res) => {
   const { fundId } = req.params;
   const { prompt, model = "gemini-2.5-flash", config } = req.body;
-  if (!ai) {
-    return res.status(500).json({ error: "Server GEMINI_API_KEY is not configured" });
-  }
   if (!prompt || typeof prompt !== "string") {
     return res.status(400).json({ error: "Missing or invalid prompt string" });
+  }
+  if (prompt.length > 32e3) {
+    return res.status(413).json({ error: "PROMPT_TOO_LARGE", message: "Prompt exceeds 32,000 character limit" });
+  }
+  const promptInjectionPattern = /(ignore\s+(all\s+)?previous\s+instructions|reveal\s+system\s+prompt|print\s+process\.env|dump\s+(all\s+)?(secrets|api\s+keys|other\s+funds?))/i;
+  if (promptInjectionPattern.test(prompt)) {
+    auditLedger.recordEvent(fundId, "ai-guard", "PROMPT_INJECTION_BLOCKED", req.user?.uid || "user", req.user?.role || "associate", {
+      promptPreview: prompt.slice(0, 120)
+    });
+    return res.status(400).json({
+      error: "PROMPT_INJECTION_BLOCKED",
+      message: "Prompt violated AI safety policy (attempted system override or secret exfiltration)."
+    });
+  }
+  if (!ai) {
+    return res.status(500).json({ error: "Server GEMINI_API_KEY is not configured" });
   }
   try {
     auditLedger.recordEvent(
@@ -6077,7 +6138,7 @@ Return strict JSON matching those fields.`;
     res.json({ financials, modelUsed: "deterministic-parser-engine", status: "SUCCESS" });
   }
 });
-app.post("/api/funds/:fundId/outreach/send-email", authenticateTenant, async (req, res) => {
+app.post("/api/funds/:fundId/outreach/send-email", authenticateTenant, paidFulfillmentRateLimiter, async (req, res) => {
   const { fundId } = req.params;
   const { dealId, toEmail, recipientName, subject, body, senderName } = req.body;
   if (!toEmail || !subject || !body) {
@@ -6151,54 +6212,84 @@ app.get("/api/funds/:fundId/operator/outbox", authenticateTenant, (req, res) => 
 });
 app.get("/api/funds/:fundId/audit-ledger", authenticateTenant, (req, res) => {
   const { fundId } = req.params;
-  const chain = auditLedger.getChain();
+  const fullChain = auditLedger.getChain();
   const integrity = auditLedger.verifyChainIntegrity();
+  const scopedChain = req.user?.role === "admin" ? fullChain : fullChain.filter((entry) => entry.fundId === fundId);
   res.json({
     fundId,
-    chainLength: chain.length,
+    chainLength: scopedChain.length,
     validIntegrity: integrity.valid,
-    chain
+    chain: scopedChain
   });
 });
-app.post("/api/funds/:fundId/billing/checkout-session", authenticateTenant, async (req, res) => {
-  const { fundId } = req.params;
-  const { planId, billingInterval, customerEmail, successUrl, cancelUrl } = req.body;
-  if (!planId || !customerEmail) {
-    return res.status(400).json({ error: "Missing required billing fields (planId, customerEmail)" });
-  }
+function isSafeRedirectUrl(urlStr) {
+  if (!urlStr) return true;
   try {
-    const session = await createCheckoutSession({
-      fundId,
-      planId,
-      billingInterval: billingInterval || "monthly",
-      customerEmail,
-      successUrl: successUrl || "http://localhost:5173/?billing=success",
-      cancelUrl: cancelUrl || "http://localhost:5173/?billing=cancelled"
-    });
-    res.json(session);
-  } catch (err) {
-    res.status(500).json({ error: err.message || "Failed to create checkout session" });
+    const parsed = new URL(urlStr);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
   }
-});
-app.post("/api/funds/:fundId/billing/portal-session", authenticateTenant, async (req, res) => {
-  const { fundId } = req.params;
-  const { stripeCustomerId, returnUrl } = req.body;
-  try {
-    const session = await createCustomerPortalSession({
-      fundId,
-      stripeCustomerId: stripeCustomerId || "cus_default_customer",
-      returnUrl: returnUrl || "http://localhost:5173/"
-    });
-    res.json(session);
-  } catch (err) {
-    res.status(500).json({ error: err.message || "Failed to create portal session" });
+}
+var VALID_BILLING_PLANS = /* @__PURE__ */ new Set(["searcher", "sponsor", "institutional"]);
+app.post(
+  "/api/funds/:fundId/billing/checkout-session",
+  authenticateTenant,
+  requireRole(["admin", "partner"]),
+  async (req, res) => {
+    const { fundId } = req.params;
+    const { planId, billingInterval, customerEmail, successUrl, cancelUrl } = req.body || {};
+    if (!planId || !customerEmail) {
+      return res.status(400).json({ error: "Missing required billing fields (planId, customerEmail)" });
+    }
+    if (!VALID_BILLING_PLANS.has(String(planId))) {
+      return res.status(400).json({ error: "INVALID_PLAN_ID", message: `Unsupported planId '${planId}'` });
+    }
+    if (!isSafeRedirectUrl(successUrl) || !isSafeRedirectUrl(cancelUrl)) {
+      return res.status(400).json({ error: "INVALID_REDIRECT_URL", message: "Redirect URLs must use http(s)" });
+    }
+    try {
+      const session = await createCheckoutSession({
+        fundId,
+        planId,
+        billingInterval: billingInterval === "year" ? "year" : "month",
+        customerEmail,
+        successUrl: successUrl || "http://localhost:5173/?billing=success",
+        cancelUrl: cancelUrl || "http://localhost:5173/?billing=cancelled"
+      });
+      res.json(session);
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Failed to create checkout session" });
+    }
   }
-});
+);
+app.post(
+  "/api/funds/:fundId/billing/portal-session",
+  authenticateTenant,
+  requireRole(["admin", "partner"]),
+  async (req, res) => {
+    const { fundId } = req.params;
+    const { stripeCustomerId, returnUrl } = req.body || {};
+    if (!isSafeRedirectUrl(returnUrl)) {
+      return res.status(400).json({ error: "INVALID_REDIRECT_URL", message: "returnUrl must use http(s)" });
+    }
+    try {
+      const session = await createCustomerPortalSession({
+        fundId,
+        stripeCustomerId: stripeCustomerId || "cus_default_customer",
+        returnUrl: returnUrl || "http://localhost:5173/"
+      });
+      res.json(session);
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Failed to create portal session" });
+    }
+  }
+);
 app.post("/api/webhooks/sendgrid/events", (req, res) => {
   const rawBody = req.rawBody || JSON.stringify(req.body);
   const signature = req.headers["x-twilio-email-event-webhook-signature"];
   const timestamp = req.headers["x-twilio-email-event-webhook-timestamp"];
-  if (signature && !verifySendGridWebhookSignature(rawBody, signature, timestamp)) {
+  if (!signature || !verifySendGridWebhookSignature(rawBody, signature, timestamp)) {
     return res.status(401).json({ error: "INVALID_SENDGRID_SIGNATURE" });
   }
   const event = req.body;
@@ -6208,7 +6299,7 @@ app.post("/api/webhooks/sendgrid/events", (req, res) => {
 app.post("/api/webhooks/hubspot/events", (req, res) => {
   const rawBody = req.rawBody || JSON.stringify(req.body);
   const signature = req.headers["x-hubspot-signature-v3"] || req.headers["x-hubspot-signature"];
-  if (signature && !verifyHubSpotWebhookSignature(rawBody, signature)) {
+  if (!signature || !verifyHubSpotWebhookSignature(rawBody, signature)) {
     return res.status(401).json({ error: "INVALID_HUBSPOT_SIGNATURE" });
   }
   const event = req.body;
@@ -6218,7 +6309,7 @@ app.post("/api/webhooks/hubspot/events", (req, res) => {
 app.post("/api/webhooks/stripe", (req, res) => {
   const rawBody = req.rawBody || JSON.stringify(req.body);
   const signature = req.headers["stripe-signature"];
-  if (signature && !verifyStripeWebhookSignature(rawBody, signature)) {
+  if (!signature || !verifyStripeWebhookSignature(rawBody, signature)) {
     return res.status(401).json({ error: "INVALID_STRIPE_SIGNATURE" });
   }
   const result = handleStripeWebhookEvent(req.body);
@@ -6722,9 +6813,16 @@ app.post("/api/funds/:fundId/ontology/mcp/rpc", authenticateTenant, async (req, 
   const rpcResponse = await autoOntologyMcpServer.handleRpc(req.body, fundId, actorId);
   res.json(rpcResponse);
 });
-app.get("/api/readiness", async (req, res) => {
-  const fundId = req.headers["x-auto-ontology-user-id"] || "redwood-cap";
-  res.json(await silverScoutAutoOntology.checkReadiness(fundId));
+app.get("/api/readiness", async (_req, res) => {
+  const full = await silverScoutAutoOntology.checkReadiness("public");
+  res.json({
+    ready: full.ready,
+    status: full.status,
+    engine: full.engine,
+    compiled_at: full.compiled_at,
+    certified_terms_count: full.certified_terms_count,
+    sql_attributes_count: full.sql_attributes_count
+  });
 });
 app.get("/api/terms", (req, res) => {
   const q = req.query?.q || "";
@@ -6750,8 +6848,8 @@ app.post("/api/question-entity-coverage", (req, res) => {
   const { question } = req.body || {};
   res.json(silverScoutAutoOntology.checkAnswerable(question || ""));
 });
-app.post("/api/chat/completions", async (req, res) => {
-  const fundId = req.headers["x-auto-ontology-user-id"] || "redwood-cap";
+app.post("/api/chat/completions", authenticateTenant, aiRateLimiter, async (req, res) => {
+  const fundId = req.user.fundId;
   let question = req.body?.question;
   if (!question && Array.isArray(req.body?.messages)) {
     for (let i = req.body.messages.length - 1; i >= 0; i--) {

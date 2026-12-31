@@ -10,3 +10,4 @@ coverage/
 .ipynb_checkpoints/
 /data/
 *.zip
+.vercel

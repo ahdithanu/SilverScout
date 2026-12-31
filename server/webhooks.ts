@@ -261,6 +261,8 @@ export async function processInboundSellerReply(
   const replyLog = {
     id: `reply-${Date.now().toString(36)}`,
     timestamp: now,
+    userId: 'inbound-webhook',
+    userName: 'Inbound Seller Webhook',
     action: `Inbound Seller Reply Received — Cadence Auto-Paused`,
     channel: 'email' as const,
     outcome: 'replied_interested' as const,

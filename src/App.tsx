@@ -138,7 +138,7 @@ import {
   writeBatch,
   serverTimestamp
 } from 'firebase/firestore';
-import { Lead, LeadStatus, UserProfile } from './types';
+import { Lead, LeadStatus, UserProfile, ActivityLog, OutreachChannel } from './types';
 import { 
   analyzeLeads, 
   generateSubjectLines, 
@@ -630,8 +630,13 @@ export default function App() {
         setExtractedDocData({
           revenue: extracted.revenue,
           ebitda: extracted.ebitda,
+          netIncome: Math.round(extracted.ebitda * 0.78),
           profitMargin: (extracted.ebitda / extracted.revenue) * 100,
-          suggestedAddBacks: extracted.suggestedAddBacks
+          suggestedAddBacks: extracted.suggestedAddBacks.map(ab => ({
+            ...ab,
+            rationale: (ab as any).rationale || 'Extracted discretionary SDE add-back from financial statement'
+          })),
+          confidenceScore: 90
         });
         setIsParsingDoc(false);
         return;
@@ -649,8 +654,13 @@ export default function App() {
           setExtractedDocData({
             revenue: fallback.revenue,
             ebitda: fallback.ebitda,
+            netIncome: Math.round(fallback.ebitda * 0.78),
             profitMargin: (fallback.ebitda / fallback.revenue) * 100,
-            suggestedAddBacks: fallback.suggestedAddBacks
+            suggestedAddBacks: fallback.suggestedAddBacks.map(ab => ({
+              ...ab,
+              rationale: (ab as any).rationale || 'Standard discretionary owner add-back adjustment'
+            })),
+            confidenceScore: 85
           });
         } finally {
           setIsParsingDoc(false);
@@ -1139,9 +1149,10 @@ export default function App() {
           if (!snap.exists()) {
             const newProfile: UserProfile = {
               uid: firebaseUser.uid,
+              fundId: 'redwood-cap',
               email: firebaseUser.email || '',
               displayName: firebaseUser.displayName || 'Partner',
-              role: 'partner',
+              role: 'associate',
               industryMultiples: {},
               valuationParameters: {
                 defaultProfitMargin: 20,
@@ -1165,9 +1176,10 @@ export default function App() {
           console.warn("Could not load user profile from Firestore, using in-memory profile:", fetchErr);
           setProfile({
             uid: firebaseUser.uid,
+            fundId: 'redwood-cap',
             email: firebaseUser.email || '',
             displayName: firebaseUser.displayName || 'Partner',
-            role: 'partner',
+            role: 'associate',
             industryMultiples: {},
             valuationParameters: {
               defaultProfitMargin: 20,
@@ -1960,6 +1972,7 @@ export default function App() {
                 setUser(demoUser);
                 setProfile({
                   uid: 'demo-partner-1',
+                  fundId: 'redwood-cap',
                   email: 'partner@silverscout.ai',
                   displayName: 'PE Partner',
                   role: 'partner',
@@ -3257,7 +3270,7 @@ export default function App() {
                       />
                     </div>
                     <Button 
-                      onClick={handleCitySearch} 
+                      onClick={() => handleCitySearch()} 
                       disabled={isSearchingCity || !citySearchQuery.trim()}
                       className="gap-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-5"
                     >
@@ -4543,8 +4556,8 @@ export default function App() {
                 <div className="flex items-center gap-4">
                   <h3 className="font-bold">Lead Intelligence Report</h3>
                   <PresenceAvatars viewers={[
-                    profile || { uid: 'u1', email: 'user@fund.com', displayName: 'Current User', role: 'partner' },
-                    { uid: 'u2', email: 'sarah@fund.com', displayName: 'Sarah J.', role: 'associate' }
+                    profile || { uid: 'u1', fundId: 'redwood-cap', email: 'user@fund.com', displayName: 'Current User', role: 'partner' },
+                    { uid: 'u2', fundId: 'redwood-cap', email: 'sarah@fund.com', displayName: 'Sarah J.', role: 'associate' }
                   ]} />
                 </div>
                 <button onClick={() => setSelectedLead(null)} className="text-zinc-400 hover:text-zinc-600">

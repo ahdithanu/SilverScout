@@ -167,6 +167,7 @@ test('Silver-Scout NVIDIA Auto-Ontology Engine & MCP Integration', async t => {
     assert.equal(askRes.data.rows[0].multiple_sanity_verified, true);
 
     const compatChatRes = await dispatchRoute('POST', '/api/chat/completions', {
+      headers: { authorization: `Bearer ${associateToken}` },
       body: {
         messages: [{ role: 'user', content: 'What is the average EBITDA and valuation multiple across targets?' }]
       }
@@ -216,5 +217,53 @@ test('Silver-Scout NVIDIA Auto-Ontology Engine & MCP Integration', async t => {
     );
     assert.ok(crossTenantRes.error);
     assert.equal(crossTenantRes.error?.code, -32001);
+  });
+
+  await t.test('synthesizes live LLM multi-table SQL with validateSql hard safety gate and fallback', async () => {
+    try {
+      // 1. Valid multi-table JOIN synthesized by LLM (wrapped in markdown fence)
+      silverScoutAutoOntology.setSqlSynthesizer(async (_q, fundId, prompt) => {
+        assert.ok(prompt.includes(`fund_id = '${fundId}'`));
+        assert.ok(prompt.includes('attr_implied_ev_multiple'));
+        return {
+          provider: 'nvidia_nim',
+          model: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+          sql:
+            '```sql\n' +
+            `SELECT l.name, d.current_stage, ROUND(l.valuation_estimate / NULLIF(l.ebitda, 0), 2) AS ev_mult ` +
+            `FROM leads l LEFT JOIN deals d ON d.lead_id = l.id AND d.fund_id = '${fundId}' ` +
+            `WHERE l.fund_id = '${fundId}' ORDER BY l.exit_propensity_score DESC LIMIT 25;\n` +
+            '```'
+        };
+      });
+
+      const llmOk = await silverScoutAutoOntology.askQuestion(
+        'Join leads with active deal FSM stages and compute implied EV multiple',
+        'redwood-cap'
+      );
+      assert.equal(llmOk.answerable, true);
+      assert.equal(llmOk.provenance.synthesis_source, 'llm_nvidia_nim');
+      assert.equal(llmOk.provenance.synthesis_model, 'nvidia/nemotron-3.5-lightning-30b-a3b');
+      assert.ok(llmOk.sql.includes('LEFT JOIN deals'));
+      assert.equal(llmOk.provenance.tenant_isolation_verified, true);
+
+      // 2. Unsafe LLM SQL (missing fund_id tenant filter) must be rejected & fall back to deterministic compiler
+      silverScoutAutoOntology.setSqlSynthesizer(async () => ({
+        provider: 'gemini',
+        model: 'gemini-2.5-flash',
+        sql: 'SELECT id, name, ebitda FROM leads LIMIT 25'
+      }));
+
+      const llmBlocked = await silverScoutAutoOntology.askQuestion(
+        'Show top HVAC leads by exit propensity score',
+        'redwood-cap'
+      );
+      assert.equal(llmBlocked.answerable, true);
+      assert.equal(llmBlocked.provenance.synthesis_source, 'deterministic_compiler');
+      assert.ok(llmBlocked.provenance.fallback_reason.includes('Zero-Trust Multi-Tenancy Violation'));
+      assert.ok(llmBlocked.sql.includes("leads.fund_id = 'redwood-cap'"));
+    } finally {
+      silverScoutAutoOntology.setSqlSynthesizer(null);
+    }
   });
 });
